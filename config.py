@@ -11,16 +11,19 @@ import shutil
 import sys
 from pathlib import Path
 
+from .auth import create_session_token, is_loopback_host
+
 # ---------------------------------------------------------------------------
 # 项目根目录与产物目录
 # ---------------------------------------------------------------------------
 # 开发模式：workbench/config.py 的上一级；exe 模式（PyInstaller frozen）：
 # 优先环境变量 WORKBENCH_PROJECT_ROOT，否则从 exe 所在目录向上查找
-# 含 CLAUDE.md / pytest.ini 的祖先目录（兼容 exe 放在项目根或其子目录）。
+# 优先 AGENTS.md；只有祖先中不存在 AGENTS.md 时才回退 CLAUDE.md。
 def _find_project_root(start: Path) -> Path:
     for candidate in [start, *start.parents]:
-        if (candidate / "CLAUDE.md").exists() or (candidate / "pytest.ini").exists():
-            return candidate
+        for marker in ("AGENTS.md", "CLAUDE.md"):
+            if (candidate / marker).is_file() and (candidate / "pytest.ini").is_file():
+                return candidate
     return start
 
 
@@ -36,7 +39,7 @@ else:
 DIR_TEST_POINTS = PROJECT_ROOT / "pipeline" / "02-test-points"          # 测试点文档 *.md
 DIR_TEST_CASES = PROJECT_ROOT / "pipeline" / "03-test-cases"            # 测试用例 *.xlsx
 DIR_TESTS = PROJECT_ROOT / "pipeline" / "04-test-scripts"              # pytest 用例脚本
-DIR_PAGES = PROJECT_ROOT / "pages"                                      # POM 页面对象
+DIR_PAGES = PROJECT_ROOT / "src" / "pages"                               # POM 页面对象
 DIR_SCREENSHOTS = PROJECT_ROOT / "pipeline" / "01-screenshots"          # 测试点分析输入截图
 DIR_SHOT_TEST_POINTS = DIR_SCREENSHOTS                                 # 输入截图直接位于 01-screenshots/
 DIR_SHOT_FAILURES = PROJECT_ROOT / "pipeline" / "05-results" / "screenshots" / "failures"
@@ -44,6 +47,10 @@ DIR_SHOT_SCRIPT_OUTPUT = PROJECT_ROOT / "pipeline" / "05-results" / "script-outp
 DIR_RESULTS = PROJECT_ROOT / "pipeline" / "05-results" / "reports"      # pytest 日志、摘要与正式报告
 DIR_TMP = PROJECT_ROOT / "debug" / "scratch" / "workbench"             # 工作台专用临时目录
 DIR_CHAT_UPLOADS = DIR_TMP / "chat-uploads"             # 聊天面板附件
+DIR_MUTATION_RESULTS = PROJECT_ROOT / "mutation-testing" / "results"
+DIR_MUTATION_BINDINGS = PROJECT_ROOT / "mutation-testing" / "bindings"
+DIR_REVIEW_DRAFTS = DIR_TMP / "review-drafts"
+FILE_REVIEW_LEDGER = PROJECT_ROOT / "optimization-ledger" / "review-ledger.md"
 
 FILE_CLAUDE_MD = PROJECT_ROOT / "CLAUDE.md"
 
@@ -54,6 +61,7 @@ DATA_DIR = Path(__file__).resolve().parent / "data"
 DIR_JOBS = DATA_DIR / "jobs"
 DIR_JOB_LOGS = DATA_DIR / "logs"
 DIR_REPORTS = DATA_DIR / "reports"
+DIR_REVIEW_RECEIPTS = DATA_DIR / "review-receipts"
 
 # ---------------------------------------------------------------------------
 # 可执行命令
@@ -86,9 +94,17 @@ def resolve_claude_exe() -> str:
 # claude headless 模式的权限策略（用户已确认：SKILL 任务全自动执行）
 CLAUDE_PERMISSION_MODE = os.environ.get("WORKBENCH_PERMISSION_MODE", "bypassPermissions")
 
-# Web 服务绑定
-HOST = os.environ.get("WORKBENCH_HOST", "127.0.0.1")
+# Web 服务绑定：仅允许回环地址，非回环配置在启动前拒绝。
+HOST = os.environ.get("WORKBENCH_HOST", "127.0.0.1").strip()
+if not is_loopback_host(HOST):
+    raise RuntimeError("WORKBENCH_HOST 仅允许回环地址")
 PORT = int(os.environ.get("WORKBENCH_PORT", "7860"))
+if not 1 <= PORT <= 65535:
+    raise RuntimeError("WORKBENCH_PORT 必须在 1-65535 之间")
+SESSION_TOKEN = os.environ.get("WORKBENCH_TOKEN", "").strip() or create_session_token()
+ALLOWED_HOSTS = {HOST.lower(), "127.0.0.1", "localhost"}
+if HOST.lower() == "::1":
+    ALLOWED_HOSTS.add("::1")
 
 # 轮询间隔（秒）：任务状态 + 日志刷新
 POLL_INTERVAL_SEC = 2.0

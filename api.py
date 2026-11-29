@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from . import config
 from .jobs import get_job_manager, status_badge
+from .mutation_service import MutationService, MutationServiceError
+from .review_service import ReviewService, ReviewServiceError
 
 router = APIRouter(prefix="/api", tags=["workbench"])
 
@@ -66,16 +68,153 @@ def list_files(kind: str):
     return [{"name": p.name, "path": str(p.relative_to(config.PROJECT_ROOT))} for p in files]
 
 
+_mutation_service = MutationService()
+_review_service = ReviewService()
+
+
+@router.get("/mutations/bindings")
+def mutation_bindings():
+    return _mutation_service.bindings()
+
+
+@router.get("/mutations/seeds")
+def mutation_seeds():
+    return _mutation_service.seeds()
+
+
+@router.get("/mutations/runs")
+def mutation_runs(
+    run_id: str | None = None,
+    seed_id: str | None = None,
+    status: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = Query(default=50, ge=0, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    try:
+        return _mutation_service.runs(
+            run_id=run_id, seed_id=seed_id, status=status,
+            since=since, until=until, limit=limit, offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.get("/mutations/runs/{run_id}/{seed_id}")
+def mutation_run_detail(run_id: str, seed_id: str):
+    try:
+        return _mutation_service.detail(run_id, seed_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="运行证据不存在") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.get("/mutations/runs/{run_id}/{seed_id}/proof/{proof_path:path}")
+def mutation_proof(run_id: str, seed_id: str, proof_path: str):
+    try:
+        proof = _mutation_service.proof(run_id, seed_id, proof_path)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="证据图不存在") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return Response(
+        content=proof.data,
+        media_type=proof.media_type,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.post("/mutations/run")
+def mutation_run(payload: dict):
+    binding_id = payload.get("binding_id")
+    try:
+        job = _mutation_service.start(binding_id)
+    except MutationServiceError as exc:
+        status = 400 if str(exc) == "binding_id_invalid" else 409
+        raise HTTPException(status_code=status, detail=str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {**job.to_dict(), "status_badge": status_badge(job.status)}
+
+
+@router.get("/review/snapshot")
+def review_snapshot():
+    return _review_service.snapshot()
+
+
+@router.get("/review/inputs")
+def review_inputs():
+    return _review_service.available_inputs()
+
+
+@router.post("/review/preview")
+def review_preview(payload: dict):
+    try:
+        return _review_service.preview(payload.get("paths"))
+    except ReviewServiceError as exc:
+        raise HTTPException(status_code=400, detail=exc.code) from None
+
+
+@router.post("/review/generate")
+def review_generate(payload: dict):
+    try:
+        job = _review_service.generate(
+            payload.get("paths"),
+            payload.get("criteria_version"),
+            payload.get("skill_version"),
+            payload.get("authorization_order"),
+        )
+    except ReviewServiceError as exc:
+        raise HTTPException(status_code=400, detail=exc.code) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {**job.to_dict(), "status_badge": status_badge(job.status)}
+
+
+@router.get("/review/drafts")
+def review_drafts():
+    return _review_service.list_drafts()
+
+
+@router.get("/review/drafts/{draft_id}")
+def review_draft(draft_id: str):
+    try:
+        return _review_service.read_draft(draft_id)
+    except ReviewServiceError as exc:
+        status = 404 if exc.code in {"fixed_file_invalid", "invalid_json"} else 400
+        raise HTTPException(status_code=status, detail=exc.code) from None
+
+
+@router.post("/review/register")
+def review_register(payload: dict):
+    try:
+        job = _review_service.register(payload.get("draft_id"), payload.get("authorization_order"))
+    except ReviewServiceError as exc:
+        raise HTTPException(status_code=400, detail=exc.code) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {**job.to_dict(), "status_badge": status_badge(job.status)}
+
+
 @router.get("/context")
 def project_context():
     """项目上下文摘要（CLAUDE.md 状态、目录存在性、任务统计）。"""
     manager = get_job_manager()
     jobs = manager.list()
+    try:
+        claude_exe = config.resolve_claude_exe()
+        claude_error = None
+    except FileNotFoundError as exc:
+        claude_exe = None
+        claude_error = str(exc)
     return {
         "project_root": str(config.PROJECT_ROOT),
         "claude_md_exists": config.FILE_CLAUDE_MD.exists(),
         "pytest_python_exists": config.PYTEST_PYTHON.exists(),
-        "claude_exe": config.resolve_claude_exe(),
+        "claude_exe": claude_exe,
+        "claude_error": claude_error,
         "permission_mode": config.CLAUDE_PERMISSION_MODE,
         "dirs": {
             name: str(path) for name, path in {

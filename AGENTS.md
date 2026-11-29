@@ -4,9 +4,9 @@
 
 ## 适用范围与冻结边界
 
-- 工作台业务修改一律暂缓，并登记到根目录 `workbench-TODO.md`。
+- 工作台业务默认冻结；仅 `notes-给人读一般不读/plans/工作台更新实施计划.md` 已确认的第一至六阶段为一次性例外。其余业务修改一律暂缓并登记到根目录 `workbench-TODO.md`。
 - 目录迁移允许最小路径兼容：目录常量、pytest 目标、提示词和界面路径文案；不得顺带改业务逻辑、UI 行为或扩展功能。
-- 当前不保留 `CLAUDE.md`。它对工作台上下文与规则兼容的影响已登记 TODO，不在本轮改代码补偿。
+- 当前项目不保留 `CLAUDE.md`；工作台项目上下文展示 `AGENTS.md`，frozen 项目根优先 `AGENTS.md`、回退 `CLAUDE.md`，API 废弃字段至少保留一个发布周期。
 
 ## 启动
 
@@ -33,8 +33,8 @@ workbench\dist\测试工作台\测试工作台.exe
 - 正式报告：`pipeline/05-results/reports/`
 - 脚本截图：`pipeline/05-results/script-output/`
 - 失败截图：本次运行目录的 `assets/`（正式为 `pipeline/05-results/reports/{时间戳}/assets/`，draft 为 `debug/scripts/assets/`）
-- 历史失败截图画廊：`pipeline/05-results/screenshots/failures/`（与当前报告附件目录不一致，消费逻辑暂缓）
-- 变异证据：`pipeline/05-results/mutation/`
+- 历史失败截图画廊：`pipeline/05-results/screenshots/failures/`；同时兼容当前 `pipeline/05-results/reports/{时间戳}/assets/`，由页面手动刷新。
+- 变异证据：`mutation-testing/results/`；授权绑定：`mutation-testing/bindings/`。
 - draft 报告：`debug/scripts/`
 - 工作台临时文件：`debug/scratch/workbench/`
 
@@ -44,11 +44,19 @@ workbench\dist\测试工作台\测试工作台.exe
 
 1. 更新 `UI-CHANGES.md`：本轮报告置顶，仅保留最近两轮详报；更早轮次仍有效的遗留并入文末汇总，其余删除。
 2. 迭代中发现新的 Gradio DOM、组件行为、frozen/exe 等通用坑时，同步沉淀到 `ARCHITECTURE.md` 坑清单。
-3. 提交信息以版本号开头：`v1.N：摘要`；同一天多轮使用 `v1.N.1`、`v1.N.2`，次日恢复 `v1.N`。
-4. 提交并推送 `origin main`。
+3. 提交信息以版本号开头：`v2.0：摘要`；后续常规迭代递增 minor（`v2.1`、`v2.2`），同日补丁递增 patch（`v2.0.1`、`v2.0.2`）。
+4. 本地提交，推送由用户单独触发。
 5. 代码有改动时重新打包 exe。
 
 遇到上游库 bug，先评估直接升级的 API 兼容、自定义 CSS/DOM 依赖和打包回归影响；可通过则升级并同步 `requirements.txt`，不优先绕过。
+
+## 本地服务安全与受控任务
+
+- 服务只绑定回环地址；`auth.py` 对所有 HTTP/WebSocket 请求校验 Host、Origin 和会话令牌。除根页面引导外，未授权请求不得进入 API 或 Gradio；Cookie 使用 HttpOnly + SameSite=Strict，Bearer 令牌仅从请求头读取。
+- 变异与回流评审固定入口统一由项目 `.venv/Scripts/python.exe` 子进程执行；工作台不直接加载 Playwright，不执行入口提供的 shell 命令。
+- 变异只接受已启用且未过期/撤销的绑定；授权范围、脚本/种子/适配器哈希、跨进程锁和终态证据回读缺一不可。安全或停止机制失效时禁止新任务，不得把未知结果报成成功。
+- 回流评审先显式选择批准输入并生成 24 小时不可变草稿，再用独立授权确定性登记；仅写 `optimization-ledger/review-ledger.md`，登记回执不可覆盖，恢复人工按记录 ID、写前哈希和授权顺序执行。
+- `WORKBENCH_BAILIAN_API_KEY` 只从环境变量读取，禁止写入文件、任务元数据、日志、URL 或界面；只发送明确批准输入、固定判据与必要上下文。
 
 ## 打包
 

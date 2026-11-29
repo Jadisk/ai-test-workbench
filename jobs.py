@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -44,6 +46,7 @@ class Job:
         self.meta: dict = meta or {}
         # 结构化事件流（仅内存，供聊天主面板渲染工具调用与输出；不落盘）
         self.events: list[dict] = []
+        self._save_lock = threading.Lock()
 
     # -- 持久化 --------------------------------------------------------------
     @property
@@ -55,10 +58,17 @@ class Job:
         return config.DIR_JOB_LOGS / f"{self.id}.log"
 
     def save(self) -> None:
-        self.json_path.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        with self._save_lock:
+            temporary = self.json_path.with_name(f".{self.json_path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+                    json.dump(self.to_dict(), stream, ensure_ascii=False, indent=2)
+                    stream.write("\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                temporary.replace(self.json_path)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def to_dict(self) -> dict:
         return {
@@ -83,6 +93,7 @@ class Job:
         job.result_text = data.get("result_text")
         job.claude_session_id = data.get("claude_session_id")
         job.meta = data.get("meta") or {}
+        job._save_lock = threading.Lock()
         return job
 
     # -- 日志 ----------------------------------------------------------------
@@ -121,8 +132,14 @@ class JobManager:
         config.DIR_JOB_LOGS.mkdir(parents=True, exist_ok=True)
         config.DIR_REPORTS.mkdir(parents=True, exist_ok=True)
         self._jobs: dict[str, Job] = {}
-        self._procs: dict[str, object] = {}   # job_id → Popen / ClaudeStream（可 stop）
-        self._locks = {"claude": threading.Lock(), "pytest": threading.Lock()}
+        self._procs: dict[str, object] = {}   # job_id → Popen / ClaudeStream / 子进程 holder
+        self._locks = {
+            "claude": threading.Lock(),
+            "pytest": threading.Lock(),
+            "mutation": threading.Lock(),
+            "review-generate": threading.Lock(),
+            "review-register": threading.Lock(),
+        }
         self._load_history()
 
     # -- 历史恢复 --------------------------------------------------------------
@@ -134,6 +151,8 @@ class JobManager:
                 continue
             if job.status == "running":
                 job.status = "interrupted"   # 工作台重启，子进程已死
+                job.meta["business_status"] = "interrupted"
+                job.save()
             self._jobs[job.id] = job
 
     # -- 查询 ------------------------------------------------------------------
@@ -183,6 +202,43 @@ class JobManager:
         self._register(job)
         threading.Thread(target=self._run_pytest, args=(job,), daemon=True).start()
         return job
+
+    def start_external(self, kind: str, lock_key: str, title: str, meta: dict, worker) -> Job:
+        if not self._locks[lock_key].acquire(blocking=False):
+            raise RuntimeError(f"已有同类任务在运行：{title}")
+        job = Job(kind=kind, title=title, meta=meta)
+        self._register(job)
+        threading.Thread(target=self._run_external, args=(job, lock_key, worker), daemon=True).start()
+        return job
+
+    def _run_external(self, job: Job, lock_key: str, worker) -> None:
+        try:
+            job.log(f"启动任务：{job.title}")
+            worker(job)
+            business = job.meta.get("business_status")
+            if job.status != "stopped":
+                if business in {"passed", "killed", "registered", "draft_generated", "no_new"}:
+                    job.status = "done"
+                elif business in {"cancelled", "forced", "cleanup_unknown"}:
+                    job.status = "stopped"
+                elif business == "interrupted":
+                    job.status = "interrupted"
+                else:
+                    job.status = "error"
+            job.log(
+                f"任务结束 status={job.status} business={job.meta.get('business_status', 'unknown')} "
+                f"exit={job.exit_code}"
+            )
+        except Exception as exc:
+            if job.status != "stopped":
+                job.status = "error"
+            job.meta["business_status"] = job.meta.get("business_status") or "exception"
+            job.log(f"任务异常：{type(exc).__name__}")
+        finally:
+            job.finished_at = _now()
+            job.save()
+            self._procs.pop(job.id, None)
+            self._locks[lock_key].release()
 
     def _register(self, job: Job) -> None:
         self._jobs[job.id] = job
@@ -242,8 +298,12 @@ class JobManager:
             def on_line(line: str) -> None:
                 job.log(line)
 
-            # 先起进程再循环读（run_pytest_stream 内部持有 proc，这里仅记录以便停止）
-            job.exit_code = pytest_api.run_pytest_stream(cmd, on_line)
+            # 先注册真实句柄，再逐行读取；停止按钮可立即定位进程。
+            job.exit_code = pytest_api.run_pytest_stream(
+                cmd,
+                on_line,
+                on_process=lambda proc: proc_holder.__setitem__("proc", proc),
+            )
             proc_holder.clear()
 
             summary = pytest_api.parse_junitxml(Path(job.meta["junitxml"]))
@@ -286,9 +346,38 @@ class JobManager:
             return False
         holder = self._procs.get(job_id)
         if isinstance(holder, claude_api.ClaudeStream):
+            if holder.proc is None:
+                return False
             holder.stop()
         elif isinstance(holder, dict) and "proc" in holder:
-            claude_api.kill_process_tree(holder["proc"].pid)
+            proc = holder["proc"]
+            cancel = holder.get("cancel")
+            if callable(cancel):
+                try:
+                    cancel()
+                except (OSError, ValueError):
+                    pass
+                try:
+                    proc.wait(timeout=float(job.meta.get("cancel_grace_seconds", 2.0)))
+                except subprocess.TimeoutExpired:
+                    claude_api.kill_process_tree(proc.pid)
+                    job.meta["cleanup_unknown"] = True
+            else:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    claude_api.kill_process_tree(proc.pid)
+                    job.meta["cleanup_unknown"] = True
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                job.meta["cleanup_unknown"] = True
+            except OSError:
+                if proc.poll() is None:
+                    return False
+        else:
+            return False
         job.status = "stopped"   # 中性终态：收尾线程见到 stopped 不再覆盖为 error
         job.log("⚠ 收到停止指令")
         job.save()

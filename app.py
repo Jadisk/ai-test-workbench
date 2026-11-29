@@ -21,6 +21,7 @@ from fastapi import FastAPI
 
 from . import config
 from .api import router
+from .auth import AuthMiddleware
 from .ui import build_ui
 
 
@@ -29,6 +30,12 @@ def create_app() -> FastAPI:
     app = FastAPI(title="B站 AI 测试工程化工作台")
     app.include_router(router)                                  # JSON API
     app = gr.mount_gradio_app(app, build_ui(), path="/")        # Web UI
+    app.add_middleware(
+        AuthMiddleware,
+        token=config.SESSION_TOKEN,
+        allowed_hosts=config.ALLOWED_HOSTS,
+        port=config.PORT,
+    )
     return app
 
 
@@ -50,7 +57,9 @@ def stop_server() -> bool:
 def run_server() -> None:
     """自建 Server 对象启动（替代 uvicorn.run），使退出按钮在纯服务模式同样生效。"""
     global uvicorn_server
-    server = uvicorn.Server(uvicorn.Config(app, host=config.HOST, port=config.PORT))
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=config.HOST, port=config.PORT, timeout_graceful_shutdown=5
+    ))
     uvicorn_server = server
     server.run()
 

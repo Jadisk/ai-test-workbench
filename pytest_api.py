@@ -54,7 +54,11 @@ def build_pytest_cmd(
     return cmd
 
 
-def run_pytest_stream(cmd: list[str], on_line: Optional[Callable[[str], None]] = None) -> int:
+def run_pytest_stream(
+    cmd: list[str],
+    on_line: Optional[Callable[[str], None]] = None,
+    on_process: Optional[Callable[[subprocess.Popen], None]] = None,
+) -> int:
     """运行 pytest 子进程，逐行回调输出，返回退出码。
 
     调用方（JobManager）在 on_line 中写入任务日志；进程树的终止由 JobManager 负责。
@@ -70,6 +74,8 @@ def run_pytest_stream(cmd: list[str], on_line: Optional[Callable[[str], None]] =
         env=_CHILD_ENV,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
+    if on_process is not None:
+        on_process(proc)
     assert proc.stdout is not None
     try:
         for line in proc.stdout:

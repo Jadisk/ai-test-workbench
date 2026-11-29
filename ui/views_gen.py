@@ -228,7 +228,7 @@ def build_scripts_view(timer: gr.Timer) -> dict:
                         minimum=0, maximum=200, scale=2,
                     )
                     show_all_cb = gr.Checkbox(
-                        label="显示全部用例（含未标记自动化 / 已生成）", value=False, scale=1,
+                        label="显示全部可选项（含未标记自动化；已生成仍隐藏）", value=False, scale=1,
                     )
                 cases_check = gr.CheckboxGroup(
                     label="勾选要生成的用例（编号 ｜ 自动化状态 ｜ 名称）",
@@ -276,22 +276,18 @@ def build_scripts_view(timer: gr.Timer) -> dict:
         generated_state = gr.State(set())   # 已生成编号集合
 
         def _visible_cases(cases: list, generated: set, show_all: bool) -> list:
-            """展示过滤：默认仅计划自动化；显示全部时含已生成（标注，避免误重复生成）。"""
-            if show_all:
-                return cases
-            return [c for c in cases if c["auto"] == "计划自动化"]
+            """已生成用例不进入勾选集合；显示全部仅放宽自动化状态过滤。"""
+            candidates = cases if show_all else [c for c in cases if c["auto"] == "计划自动化"]
+            return [c for c in candidates if c["id"] not in generated]
 
         def _choices_of(cases: list, generated: set, show_all: bool) -> list[tuple[str, str]]:
-            choices = []
-            for case in _visible_cases(cases, generated, show_all):
-                is_generated = case["id"] in generated
-                label = (
-                    f"{case['id']} ｜ {case['auto'] or '未标记'}"
-                    + ("（已生成）" if is_generated else "")
-                    + f" ｜ {case['name'][:26]}"
+            return [
+                (
+                    f"{case['id']} ｜ {case['auto'] or '未标记'} ｜ {case['name'][:26]}",
+                    case["id"],
                 )
-                choices.append((label, case["id"]))
-            return choices
+                for case in _visible_cases(cases, generated, show_all)
+            ]
 
         def on_parse(xlsx_path, show_all):
             """解析 Excel：全量用例清单 + 默认勾选（可自动化且未生成）。"""
@@ -334,7 +330,7 @@ def build_scripts_view(timer: gr.Timer) -> dict:
         )
 
         def start_fn(xlsx_path, selected_ids, limit, generated):
-            """提交生成：已生成的用例强制过滤（展示全部时可见但不可重复生成）。"""
+            """提交生成：已生成的用例不出现在勾选集合，提交时再次强制过滤。"""
             if not xlsx_path:
                 return None, "请先选择测试用例 Excel"
             if not selected_ids:

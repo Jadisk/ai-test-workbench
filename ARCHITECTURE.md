@@ -10,7 +10,9 @@
 launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
   └─ app.py（FastAPI + Gradio 挂载于 /；纯服务模式入口 python -m workbench.app）
        ├─ config.py（PROJECT_ROOT 锚定项目根、SKILL 注册表、prompt 构造、路径常量）
-       ├─ jobs.py（JobManager：claude/pytest 任务互斥、事件流、日志落盘）
+       ├─ auth.py（回环监听、Host/Origin 校验、Cookie/Bearer 会话授权）
+       ├─ jobs.py（JobManager：claude/pytest/变异/评审任务互斥、停止升级、日志与原子持久化）
+       ├─ mutation_service.py / review_service.py（固定入口子进程、状态协议、证据回读）
        ├─ claude_api.py / pytest_api.py（子进程调 claude CLI / pytest）
        └─ ui/__init__.py build_ui()（组装全部 UI）
 ```
@@ -25,16 +27,28 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 
 - 输入截图：`pipeline/01-screenshots/`；测试点：`pipeline/02-test-points/`；用例：`pipeline/03-test-cases/`；测试脚本：`pipeline/04-test-scripts/`。
 - 失败截图：本次运行目录的 `assets/`（正式为 `pipeline/05-results/reports/{时间戳}/assets/`，draft 为 `debug/scripts/assets/`）；脚本截图：`pipeline/05-results/script-output/`；正式运行报告：`pipeline/05-results/reports/`。`pipeline/05-results/screenshots/failures/` 仅为历史扁平截图画廊数据源。
+- 变异证据：`mutation-testing/results/`；绑定：`mutation-testing/bindings/`；评审草稿：`debug/scratch/workbench/review-drafts/`；评审登记：`optimization-ledger/review-ledger.md`；不可变回执：`workbench/data/review-receipts/`。
 - 生成期草稿仍落 `debug/scripts/`，调试截图落 `debug/screenshots/`；工作台临时文件落 `debug/scratch/workbench/`。
+
+## 受控入口与信任边界
+
+- 共享 mutation/review core 位于根仓库 `src/`，保持浏览器无关；工作台服务只做输入校验、任务编排和终态回读，Playwright 仅存在于项目 `.venv` 的固定入口子进程。
+- 变异固定入口为 `.agents/skills/mutation-run/scripts/workbench_entry.py`，评审固定入口为 `.agents/skills/feedback-review/scripts/workbench_entry.py`。stdout 只接受严格 JSON Lines 协议，stderr 脱敏；重复/非法终态立即停止接收。
+- 变异终态回读运行摘要和 proof 哈希；评审生成回读不可变草稿，登记回读不可变回执与台账解析结果。子进程退出或回读不一致不得映射为成功。
+- 授权绑定包含 `valid_from` / `expires_at`，当前时间严格大于 `expires_at` 即为过期；撤销、未生效、超范围、哈希变化均禁用。
+- 评审输入硬拒绝 `.xls/.xlsb/.xlsm`，Excel 使用 `keep_vba=False, data_only=True`；公式无缓存值即阻断。路径不得逃逸项目根或经过符号链接/Windows 联接。
+- 回流评审只发送批准输入、固定判据、阶段类型规则和必要上下文；24 小时草稿不可覆盖，登记是独立授权动作。恢复不使用自动删除，按记录 ID、写前哈希和授权顺序人工执行。
 
 ## UI 文件地图
 
 | 文件 | 职责 | 入口 |
 |---|---|---|
-| ui/__init__.py | **全部 CSS**（`_CSS`）、侧边栏、7 视图常驻 + `visible` 切换、跨视图事件链 | `build_ui()` |
-| ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染 | `build_chat_panel(timer, active_job)` → `(panel, refs dict)`，refs 含 chatbot/status/session_state/msg |
+| ui/__init__.py | **全部 CSS**（`_CSS`）、侧边栏、9 视图常驻 + `visible` 切换、跨视图事件链 | `build_ui()` |
+| ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染/Qoder 上下文复制 | `build_chat_panel(timer, active_job, active_view)` → `(panel, refs dict)`，refs 含 chatbot/status/session_state/msg |
 | ui/views_gen.py | 测试点分析 / 用例生成 / 脚本生成 | `build_analysis_view` / `build_cases_view` / `build_scripts_view` |
 | ui/views_ops.py | 脚本运行 / 结果报告 / 项目上下文 | `build_runner_view` / `build_reports_view` / `build_context_view` |
+| ui/views_mutation.py | 变异绑定门禁、运行/停止、历史与证据图 | `build_mutation_view(timer)` |
+| ui/views_review.py | 六台账快照、批准输入预览、草稿生成与独立登记 | `build_review_view(timer)` |
 | ui/common.py | 公共设施：任务区、文件列表、读取预览、@ 联想 | `build_task_area` / `bind_task_area` / `list_choices` / `read_text` / `preview_xlsx` |
 
 任务区模式：`area = build_task_area()`（返回 dict：job_id/status_md/progress_md/result_md/stop_btn），`bind_task_area(timer, area)` 接 Timer 轮询；启动回调返回 `(job_id, 状态文案)`。
@@ -47,7 +61,7 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 | 聊天页行为 | ui/chat.py | ui/__init__.py（CSS）、common.py（联想） |
 | 跨视图联动 | ui/__init__.py + 源视图 + chat.py 的 refs | — |
 | 上下文页配置展示 | views_ops.py | config.py + 被展示的源文件（如 src/corebrowser.py） |
-| 任务行为 / 后端 | jobs.py / claude_api.py / pytest_api.py | 视图侧仅 on_start 的返回结构 |
+| 任务行为 / 后端 | jobs.py / claude_api.py / pytest_api.py / mutation_service.py / review_service.py | 视图侧仅 on_start 的返回结构 |
 | 窗口 / 启动 / 打包 | launcher.py | app.py、workbench.spec |
 
 ## 事件绑定模板（复用，别发明新形）
@@ -67,7 +81,7 @@ btn.click(_make_switch(idx), outputs=[*view_groups, *sidebar_buttons]).success(f
 1. **Dropdown 标题不是 `<label>` 元素**——按 label 定位下拉不可行；每个视图可见的 `.secondary-wrap` 唯一，直接点它。
 2. Dropdown 的 input **没有 `type` attribute**，`input[type=text]` 选择器永远匹配 0 个。
 3. **Dropdown 加载时自动预选第一项**：点击当前选中项不触发 change（不发 queue/join）；验证切换必须点非 selected 项。连带要求：依赖 change 回填的组件（如文件预览）初始 value 须对齐预选的第一项，否则打开页即空白。
-4. **隐藏视图懒渲染**（实测修正，旧结论「7 视图 DOM 常驻」已过时）：初始只渲染可见视图（聊天），其余 6 视图的 DOM **不存在**；侧边栏点击触发 `visible=True` 事件后才挂载（约 1~2 秒），挂载后常驻。playwright 验证必须**先点侧边栏按钮、再 `wait_for_selector`**，对隐藏视图做 attached 等待永远超时。
+4. **隐藏视图懒渲染**（实测修正，旧结论「7 视图 DOM 常驻」已过时）：初始只渲染可见视图（聊天），其余 8 视图的 DOM **不存在**；侧边栏点击触发 `visible=True` 事件后才挂载（约 1~2 秒），挂载后常驻。playwright 验证必须**先点侧边栏按钮、再 `wait_for_selector`**，对隐藏视图做 attached 等待永远超时。
 5. **gr.Code 内容渲染在 CodeMirror**（`.cm-content`），不是 `pre code`；各组件标题/内容元素不一致（label/pre/textarea/cm-content 混用），断言按「叶子 block 的 innerText 匹配 + 内部多种内容元素兜底」最稳（叶子 block = 不含嵌套 `.block`）。
 6. Accordion 折叠时内容 DOM 在但 offsetParent 为 null——验证前先展开。
 7. **Group 真实 DOM 是 `.gr-group > .styler > 子组件`**：flex 布局必须作用于 `.styler`，作用于 `.gr-group` 不影响组件。
@@ -89,6 +103,10 @@ btn.click(_make_switch(idx), outputs=[*view_groups, *sidebar_buttons]).success(f
     - **CodeMirror 不可强约束高度**：给 `.codemirror-wrapper/.cm-editor/.cm-scroller` 设 `height:100%` 链后，懒挂载（display:none→显示）时其虚拟视口测量失准——行在 DOM（gutter/文本齐全、颜色正常）却整框空白。正确做法：**外框（`.block` 层）flex 分配高度 + overflow-y:auto 作唯一滚动宿主，CodeMirror 保持自然高全渲染**。排查此类「空白」先 dump 子元素 `getBoundingClientRect()` 确认位置是否在容器外，再怀疑渲染。
 18. **MultimodalTextbox 粘贴大段文本会变成 `paste.txt` 附件**（2026-11-20 v1.9 实证，Gradio issue #10630，5.50 仍复现）：`file_types` 白名单必须含 `"text"`，否则粘贴大段文本后**发送时报**「Invalid file type: text/plain」（报错在后端 `preprocess` 校验，不在粘贴瞬间——消息根本发不出去）。上游修复在 Gradio 6.x，本轮（v1.9）因升级影响面评估按旧策略绕行（file_types 放宽 + 文本内联）；**用户已改定策略（见 UI-CHANGES 引导语④）：今后上游问题优先评估直接升级，可升级则升并同步 requirements**——若做 Gradio 6.x 升级迭代，本坑的绕行实现可移除（粘贴文本将直接进输入框）。注意：**报错文案在 Python 侧**（grep 前端构建产物找不到），定位组件类报错先分清前端 toast / 后端 Error 再 grep 对应层。
 19. **宿主 `NO_PROXY` 含 `[::1]` 会让 frozen exe 在导入 Gradio 时崩溃**（2026-11-26 v1.10.2 实证）：httpx 构造环境代理规则时把方括号 IPv6 条目误解析为端口，报 `httpx.InvalidURL: Invalid port: ':1]'`。`app.py` 必须在导入 `gradio` 前调用 `env_compat.normalize_no_proxy()`，仅去掉 `NO_PROXY` / `no_proxy` 条目的外层方括号，不改其它代理变量；回归见 `pipeline/04-test-scripts/test_workbench_env_compat.py`。验证 exe 时保留宿主代理环境直接启动，不能用清空代理的“干净环境”掩盖该问题。
+20. **frozen 工作台不能假定可导入根仓库 Playwright**（2026-11-29 v2.0 实证）：变异/评审固定入口必须由项目 `.venv/Scripts/python.exe` 启动，`cwd` 为项目根；exe 内的服务只调用浏览器无关 core。验收必须同时验证 frozen 冷启动和真实固定入口子进程，不能只用源码模式或 fake entry 代替。
+21. **Gradio Gallery 不能直接渲染 API 相对 URL 或 data URI**（2026-11-29 v2.0 实证）：两者都会被误当成本地文件并转成 `/gradio_api/file=D:/...`。需要展示经后端鉴权、MIME 与哈希校验的图片时，由授权回调读取字节并用 `gr.HTML` 渲染 data URI；caption 必须 `html.escape`，不要用 Gallery 绕开证据读取边界。
+22. **frozen 评审入口依赖 `openai` SDK**（2026-11-29 v2.0 实证）：`src/bailian_client.py` 由固定入口动态加载，frozen 包必须收集 `openai`；只在源码环境测试无法发现漏打包，打包后需验证评审服务可加载。
+23. **Gradio SSE 长连接会阻止 Uvicorn 默认停机**（2026-11-29 v2.0 实证）：仅设置 `should_exit` 会停在 `Waiting for connections to close`。`app.py` 与 `launcher.py` 均须设置 `timeout_graceful_shutdown=5`，宽限后允许取消 SSE 任务并以退出码 0 结束；停机后的宽限取消日志与停机前运行时 Traceback 应区分验收。
 
 ## 验证惯例
 

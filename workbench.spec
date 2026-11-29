@@ -29,6 +29,7 @@ for package in [
     "uvicorn",
     "fastapi",
     "openpyxl",
+    "openai",
 ]:
     d, b, h = collect_all(package)
     datas += d
@@ -48,6 +49,9 @@ a = Analysis(
         "workbench.claude_api",
         "workbench.pytest_api",
         "workbench.api",
+        "workbench.auth",
+        "workbench.mutation_service",
+        "workbench.review_service",
         "workbench.skill_advice",
         "workbench.chat_log",
         "workbench.ui",
@@ -55,6 +59,8 @@ a = Analysis(
         "workbench.ui.common",
         "workbench.ui.views_gen",
         "workbench.ui.views_ops",
+        "workbench.ui.views_mutation",
+        "workbench.ui.views_review",
         # pywebview 原生窗口（Windows 端 Edge WebView2 后端）
         "webview",
         "webview.platforms.edgechromium",
@@ -64,12 +70,17 @@ a = Analysis(
         # 函数内 import，hook 静态分析兜底
         "src.corebrowser",
         "src.pom_base",
+        "src.mutation_core",
+        "src.review_core",
+        "src.review_inputs",
+        "src.bailian_client",
+        "src.local_lock",
         "src",
     ],
     # 排除与工作台无关的重依赖，显著瘦身（pytest/playwright 等仍由项目 .venv 运行）
     excludes=[
         "playwright", "pytest", "pytest_asyncio", "pytest_playwright",
-        "anthropic", "openai", "xmind", "locust", "weasyprint",
+        "anthropic", "xmind", "locust", "weasyprint",
         "faker", "loguru", "black", "flake8", "mypy",
         "IPython", "jupyter", "tkinter", "matplotlib",
     ],

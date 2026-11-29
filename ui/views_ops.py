@@ -155,7 +155,12 @@ def build_reports_view(timer: gr.Timer) -> gr.Group:
         )
 
         gr.Markdown("### 失败截图（历史目录 `pipeline/05-results/screenshots/failures/`；当前正式截图在 `reports/{时间戳}/assets/`）")
-        gr.Gallery(value=_failures_gallery(), columns=4, height=320, interactive=False)
+        with gr.Row():
+            btn_failures_refresh = gr.Button("刷新截图", scale=1)
+        failures_gallery = gr.Gallery(value=_failures_gallery(), columns=4, height=320, interactive=False)
+        btn_failures_refresh.click(
+            lambda: gr.update(value=_failures_gallery()), outputs=[failures_gallery],
+        )
         return view
 
 
@@ -168,11 +173,14 @@ def _pytest_job_choices() -> list[tuple[str, str]]:
 
 
 def _failures_gallery() -> list[tuple[str, str]]:
-    """失败截图画廊（最新 20 张）。"""
-    return [
-        (path, Path(path).name)
-        for path in list_files(config.DIR_SHOT_FAILURES, (".png", ".jpg"))[:20]
-    ]
+    """失败截图画廊：兼容历史扁平目录与当前 reports/{时间戳}/assets/。"""
+    paths = list_files(config.DIR_SHOT_FAILURES, (".png", ".jpg"))
+    if config.DIR_RESULTS.is_dir():
+        for assets in config.DIR_RESULTS.glob("*/assets"):
+            if assets.is_dir():
+                paths.extend(list_files(assets, (".png", ".jpg")))
+    unique = sorted(set(paths), key=lambda path: Path(path).stat().st_mtime, reverse=True)
+    return [(path, Path(path).name) for path in unique[:20]]
 
 
 # ---------------------------------------------------------------------------
@@ -188,13 +196,30 @@ def build_context_view(timer: gr.Timer) -> gr.Group:
         )
         gr.Markdown("#### 浏览器配置（src/corebrowser.py，实际生效值）")
         gr.Markdown(_browser_config_md())
-        with gr.Accordion("CLAUDE.md（项目规范，含目录结构与约定）", open=False):
+        gr.Markdown("#### Claude CLI 启动诊断")
+        gr.Markdown(_claude_diagnostic_md())
+        with gr.Accordion("AGENTS.md（项目规范，含目录结构与约定）", open=False):
             gr.Code(
-                value=read_text(config.FILE_CLAUDE_MD),
-                label="CLAUDE.md 原文（可全选复制）",
+                value=read_text(config.PROJECT_ROOT / "AGENTS.md"),
+                label="AGENTS.md 原文（可全选复制）",
                 language="markdown", interactive=False, lines=22, wrap_lines=True,
             )
         return view
+
+
+def _claude_diagnostic_md() -> str:
+    import shutil
+
+    try:
+        executable = config.resolve_claude_exe()
+        return f"- Claude CLI：`{executable}`\n- 状态：可用"
+    except FileNotFoundError as exc:
+        return (
+            f"- Claude CLI：未找到\n- 原因：{exc}\n"
+            f"- PATH 中 claude：`{shutil.which('claude') or '无'}`\n"
+            "- 配置入口：设置 `WORKBENCH_CLAUDE_CMD` 为可执行文件绝对路径后重启工作台；"
+            "fnm/explorer 启动时应使用已加载 Node 环境的同一用户会话。"
+        )
 
 
 _BROWSER_CONFIG_KEYS = {

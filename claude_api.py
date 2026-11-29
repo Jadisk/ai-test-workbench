@@ -207,10 +207,19 @@ class ClaudeStream:
                 return  # result 是终止事件，后续交给 exit
 
     def stop(self) -> None:
-        """终止子进程树（幂等）。"""
+        """先请求终止，宽限后升级到进程树强杀（幂等）。"""
         proc = self.proc
-        if proc is not None and proc.poll() is None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
             kill_process_tree(proc.pid)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
 
     def stderr_lines(self) -> list[str]:
         """子进程 stderr 已收集的行（最多 50 行，任务结束/异常时落日志用于排查）。"""

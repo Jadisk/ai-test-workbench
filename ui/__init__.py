@@ -11,7 +11,7 @@ import gradio as gr
 
 from .. import config
 from ..jobs import get_job_manager
-from . import chat, views_gen, views_ops
+from . import chat, views_gen, views_mutation, views_ops, views_review
 
 _CSS = """
 #workbench-header { text-align: center; padding: 4px 0 0; }
@@ -90,7 +90,8 @@ _CSS = """
 # 侧边栏按钮定义：(按钮文字, 视图序号)
 _SIDEBAR = [
     ("聊天", 0), ("测试点分析", 1), ("用例生成", 2), ("脚本生成", 3),
-    ("脚本运行", 4), ("结果报告", 5), ("项目上下文", 6),
+    ("脚本运行", 4), ("结果报告", 5), ("项目上下文", 6), ("变异测试", 7),
+    ("回流评审", 8),
 ]
 
 
@@ -119,6 +120,7 @@ def build_ui() -> gr.Blocks:
             )
 
         active_job = gr.State(None)  # 当前聊天流中渲染的 SKILL 任务 id（仅聊天 /命令）
+        active_view = gr.State("聊天")
         timer = gr.Timer(config.POLL_INTERVAL_SEC)
 
         with gr.Row(equal_height=False):
@@ -132,18 +134,20 @@ def build_ui() -> gr.Blocks:
                 btn_quit.click(_quit_service, inputs=[], outputs=[],
                                show_progress="hidden")
 
-            # ---------------- 主区：7 个视图（聊天默认可见） ----------------
+            # ---------------- 主区：功能视图（聊天默认可见） ----------------
             with gr.Column(scale=7):
-                view_chat, chat_refs = chat.build_chat_panel(timer, active_job)
+                view_chat, chat_refs = chat.build_chat_panel(timer, active_job, active_view)
                 analysis = views_gen.build_analysis_view(timer)
                 cases = views_gen.build_cases_view(timer)
                 scripts = views_gen.build_scripts_view(timer)
                 view_runner = views_ops.build_runner_view(timer)
                 view_reports = views_ops.build_reports_view(timer)
                 view_context = views_ops.build_context_view(timer)
+                view_mutation = views_mutation.build_mutation_view(timer)
+                view_review = views_review.build_review_view(timer)
 
         view_groups = [view_chat, analysis["view"], cases["view"], scripts["view"],
-                       view_runner, view_reports, view_context]
+                       view_runner, view_reports, view_context, view_mutation, view_review]
 
         # ---------------- 侧边栏切换视图（含按钮高亮联动） ----------------
         def _make_switch(idx: int):
@@ -157,13 +161,17 @@ def build_ui() -> gr.Blocks:
         for button, (_text, idx) in zip(sidebar_buttons, _SIDEBAR):
             button.click(_make_switch(idx), inputs=[],
                          outputs=[*view_groups, *sidebar_buttons],
-                         show_progress="hidden")
+                         show_progress="hidden").success(
+                lambda name=_text: name, inputs=[], outputs=[active_view], show_progress="hidden",
+            )
 
         # ---------------- 完善 SKILL：切到聊天后把讨论 prompt 预填进消息栏 ----------------
         adv = analysis["advice"]
         adv["btn"].click(
             _make_switch(0), inputs=[],
             outputs=[*view_groups, *sidebar_buttons], show_progress="hidden",
+        ).success(
+            lambda: "聊天", inputs=[], outputs=[active_view], show_progress="hidden",
         ).success(
             adv["fn"],
             inputs=[*adv["inputs"], chat_refs["msg"]],

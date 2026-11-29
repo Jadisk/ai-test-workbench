@@ -116,7 +116,8 @@ def _start_server_thread(host: str, port: int):
     # sys.stdout.isatty()，windowed exe 下 stdout 为 None 直接崩溃），
     # uvicorn 日志改为沿 root logger 落入 launcher.log
     server_config = uvicorn.Config(app=app_module.app, host=host, port=port,
-                                   log_level="info", log_config=None)
+                                   log_level="info", log_config=None,
+                                   timeout_graceful_shutdown=5)
     server = uvicorn.Server(server_config)
     app_module.uvicorn_server = server  # 注入引用：供「退出服务」按钮优雅停机
     thread = threading.Thread(target=server.run, daemon=True)
