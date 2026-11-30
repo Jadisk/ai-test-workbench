@@ -630,6 +630,26 @@ def _parse_catalog_models(payload: object) -> tuple[list[dict], object]:
     return models, usage
 
 
+def _parse_catalog_output(output: str) -> tuple[list[dict], object]:
+    try:
+        return _parse_catalog_models(_parse_json_output(output))
+    except RuntimeError:
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines or any(line.startswith(("{", "[")) for line in lines):
+            raise
+        items = []
+        for line in lines:
+            if line.upper() in {"MODEL", "MODELS"}:
+                continue
+            if line.lower().endswith(":") and "model" in line.lower():
+                continue
+            items.append({"value": line, "displayName": line, "isEnabled": True})
+        if not items:
+            raise RuntimeError("Qoder CLI 模型目录为空")
+        return items, None
+
+
 def _load_catalog_models(command_runner=None) -> tuple[list[dict], object]:
     runner = command_runner or _run_cli_command
     cli = _resolve_cli_path()
@@ -641,7 +661,7 @@ def _load_catalog_models(command_runner=None) -> tuple[list[dict], object]:
         [cli, "--list-models", "--output-format", "json"],
         _CATALOG_MODELS_TIMEOUT_SECONDS,
     )
-    return _parse_catalog_models(_parse_json_output(completed.stdout))
+    return _parse_catalog_output(completed.stdout)
 
 
 async def _load_usage_with_sdk():
