@@ -165,13 +165,8 @@ def stream_chat(prompt: str, display_text: str, history: list, session_data: dic
                 session_id = event.get("session_id") or session_id
                 session_payload = _session_payload(provider, session_id, conversation_id)
                 usage_extra = qoder_api.result_usage_extra(event)
-                if provider == "qoder":
-                    usage_note = qoder_api.result_note(event)
-                else:
-                    cost = event.get("cost_usd")
-                    usage_note = f" ｜ 成本 ${cost:.4f}" if isinstance(cost, (int, float)) else ""
                 tool_note = ""
-                yield history, gr.update(value=None), session_payload, f"本轮完成{usage_note}"
+                yield history, gr.update(value=None), session_payload, "本轮完成"
             elif event["kind"] == "stderr":
                 tool_note = f"{event['line'][:160]}"
                 yield history, gr.update(value=None), session_payload, tool_note
@@ -231,12 +226,6 @@ def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.Stat
             label="消息",
             lines=5, max_lines=12,          # 预填讨论 prompt 时可撑开，flex 布局下对话区自动让位
         )
-        with gr.Row(visible=False):
-            btn_copy_context = gr.Button("生成上下文到 Qoder", size="sm", scale=0)
-            qoder_context = gr.Textbox(
-                label="可复制上下文（不含令牌、日志和任务原文）",
-                lines=2, interactive=False, show_copy_button=True, scale=7,
-            )
         # 实时联想候选区（/ SKILL 命令、@ 文件引用；点击回填输入框）
         # suggest_component 在 Blocks 上下文中创建（初始化完整），事件回调中复用（勿新建）
         suggest_component = gr.Textbox(visible=False)
@@ -427,37 +416,6 @@ def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.Stat
         msg.submit(
             lambda: gr.update(visible=False),
             inputs=[], outputs=[suggestions], show_progress="hidden", queue=False,
-        )
-
-        def build_qoder_context(payload: dict, job_id_value: str | None, view_name: str):
-            import json
-            import re
-
-            text = (payload or {}).get("text") or ""
-            attachments = list((payload or {}).get("files") or [])
-            references = re.findall(r"@([^\s@，。,；;：:]+)", text)
-            job = get_job_manager().get(job_id_value or "")
-            task = None
-            if job:
-                task = {
-                    "id": job.id, "kind": job.kind, "title": job.title,
-                    "status": job.status, "business_status": job.meta.get("business_status"),
-                    "stage": job.meta.get("stage"),
-                }
-            context = {
-                "project_root": str(config.PROJECT_ROOT),
-                "current_view": view_name or "聊天",
-                "selected_artifacts": attachments + references,
-                "task_summary": task,
-                "instruction": "请基于上述项目上下文继续分析；不要读取或输出凭据、Cookie、令牌。",
-            }
-            return json.dumps(context, ensure_ascii=False, indent=2)
-
-        btn_copy_context.click(
-            build_qoder_context,
-            inputs=[msg, active_job, active_view],
-            outputs=[qoder_context],
-            show_progress="hidden",
         )
 
         # ---------------------------------------------------------------

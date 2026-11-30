@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from .auth import create_session_token, is_loopback_host
-from .standard import load_standard_page
+from .standard import load_standard_asset, load_standard_page
 
 # ---------------------------------------------------------------------------
 # 项目根目录与产物目录
@@ -211,9 +211,17 @@ def _page_from_note(note: str, page: str | None = None) -> str | None:
 
 def build_analysis_prompt(screenshot: str, note: str = "", provider: str = AI_PROVIDER) -> str:
     """测试点分析：web-test-analysis SKILL，显式指定本次分析的截图（单张）。"""
+    from .standard import StandardError, load_standard_page_for_screenshot
+
+    page = ""
+    try:
+        standard = load_standard_page_for_screenshot(screenshot, root=PROJECT_ROOT)
+        page = f"（页面标识：{standard['page']}）"
+    except StandardError:
+        pass
     return (
         "请读取 .claude/skills/web-test-analysis/SKILL.md 并严格按其中规范执行测试点分析。\n\n"
-        f"本次分析的截图（绝对路径）：{Path(screenshot).resolve()}\n\n"
+        f"本次分析的截图（绝对路径）：{Path(screenshot).resolve()}{page}\n\n"
         f"补充说明：{note.strip() or '无'}\n\n"
         "先读取 pipeline/standard.json，按 pages[*].released_at 选择最新标准版并比对相同页面的标准测试点；"
         "补充说明含 page=... 时只比对指定页面。同页面必须沿用页面标识和既有编号，新增编号先 reserve。\n"
@@ -225,9 +233,13 @@ def build_analysis_prompt(screenshot: str, note: str = "", provider: str = AI_PR
     )
 
 
-def build_cases_prompt(note: str = "", provider: str = AI_PROVIDER, page: str | None = None) -> str:
-    """用例生成：默认读取最新标准版，候选生成后自动同步。"""
-    standard = load_standard_page(_page_from_note(note, page), root=PROJECT_ROOT, required=("test_points",))
+def build_cases_prompt(note: str = "", provider: str = AI_PROVIDER, page: str | None = None,
+                       standard_file: str | None = None) -> str:
+    """用例生成：读取所选标准版，候选生成后自动同步。"""
+    standard = (
+        load_standard_asset(standard_file, "test_points", root=PROJECT_ROOT)
+        if standard_file else load_standard_page(_page_from_note(note, page), root=PROJECT_ROOT, required=("test_points",))
+    )
     return (
         "请读取 .claude/skills/test-case-generation/SKILL.md 并严格按其中规范执行测试用例生成。\n\n"
         f"标准版页面标识：{standard['page']}（{standard['name']}）\n"
@@ -242,13 +254,17 @@ def build_cases_prompt(note: str = "", provider: str = AI_PROVIDER, page: str | 
     )
 
 
-def build_script_prompt(case_ids: str, limit: int = 0, provider: str = AI_PROVIDER, page: str | None = None) -> str:
+def build_script_prompt(case_ids: str, limit: int = 0, provider: str = AI_PROVIDER, page: str | None = None,
+                        standard_file: str | None = None) -> str:
     """脚本生成：默认读取最新标准版，统一经 script-common 路由到 FUNC/UI/PERF 子技能。
 
     case_ids 为逗号分隔编号或 ALL（全量模式）；limit 为可选数量上限（0 = 不限）。
     入选、跳过与回填规则以 script-common 为准，工作台不另造口径。
     """
-    standard = load_standard_page(page, root=PROJECT_ROOT)
+    standard = (
+        load_standard_asset(standard_file, "test_cases", root=PROJECT_ROOT)
+        if standard_file else load_standard_page(page, root=PROJECT_ROOT)
+    )
     ids_line = "ALL（全量模式：按 script-common 规则选取候选）" if case_ids.strip().upper() == "ALL" else case_ids.strip()
     prompt = (
         "请执行自动化脚本生成：\n"

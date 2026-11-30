@@ -814,23 +814,11 @@ def format_usage_md(usage: dict | None) -> str:
     parts = []
     quota = usage.get("userQuota") or {}
     if isinstance(quota.get("remaining"), (int, float)):
-        note = f"主额度剩余 {quota['remaining']:.4f} {quota.get('unit') or 'Credits'}"
-        if isinstance(quota.get("percentage"), (int, float)):
-            note += f"（已用 {quota['percentage']:.1f}%）"
-        parts.append(note)
+        parts.append(f"主额度：{round(quota['remaining'])}")
     add_on = usage.get("addOnQuota") or {}
     if isinstance(add_on.get("remaining"), (int, float)):
-        parts.append(f"赠送额度剩余 {add_on['remaining']:.4f} {add_on.get('unit') or 'Credits'}")
-    if isinstance(usage.get("totalUsagePercentage"), (int, float)):
-        parts.append(f"总额度已用 {usage['totalUsagePercentage']:.1f}%")
-    return "Credits：" + (" ｜ ".join(parts) if parts else "暂无额度数据")
-
-
-def result_note(event: dict) -> str:
-    credits = event.get("credits")
-    if isinstance(credits, (int, float)):
-        return f" ｜ 消耗 {credits:.4f} Credits"
-    return ""
+        parts.append(f"剩余额度：{round(add_on['remaining'])}")
+    return "Credits：" + (" | ".join(parts) if parts else "暂无额度数据")
 
 
 def result_usage_extra(event: dict) -> str:

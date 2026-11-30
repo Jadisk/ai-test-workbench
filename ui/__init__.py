@@ -14,11 +14,12 @@ body { overflow: hidden; }
 .gradio-container footer { display: none !important; }
 #workbench-header { height: 92px; padding: 0; overflow: hidden; }
 #workbench-header h1 { margin: 0 0 2px; font-size: 21px; }
-.model-controls { max-width: 760px; margin: 4px auto 0; flex-wrap: nowrap !important; }
-.model-controls .gr-dropdown, .model-controls .gr-button { margin: 0 !important; }
-.model-controls .gr-markdown { min-width: 120px; align-self: center; margin: 0 !important; }
-.model-controls .gr-markdown p { margin: 0; white-space: nowrap; }
-.sidebar { height: 100%; overflow: hidden; }
+.model-controls { width: 100%; max-width: none; margin: 4px 0 0; flex-wrap: nowrap !important; }
+.model-controls .gr-dropdown, .model-controls .gr-button { margin: 0 !important; min-width: 0; }
+.model-controls > .md { flex: 1 1 auto; min-width: max-content; align-self: center; margin: 0 !important; text-align: right; }
+.model-controls > .md p { margin: 0; white-space: nowrap; }
+.gradio-container .model-controls .md { text-align: right; }
+.sidebar { height: 100%; overflow-y: auto; overflow-x: hidden; }
 .sidebar .btn { justify-content: flex-start; }
 .sidebar .quit-btn { margin-top: 24px; }
 .app-shell { height: calc(100vh - 144px); min-height: 0; flex-wrap: nowrap !important; }
@@ -275,4 +276,29 @@ def build_ui() -> gr.Blocks:
                 lambda name=_text: name, inputs=[], outputs=[active_view], show_progress="hidden",
             )
 
-    return demo
+        demo.load(
+            None,
+        js="""() => {
+            if (window.__workbenchChatKeys) return;
+            window.__workbenchChatKeys = true;
+            document.addEventListener('keydown', (event) => {
+                if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+                const area = event.target.closest ? event.target.closest('.chat-view textarea') : null;
+                if (!area) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey) {
+                    const start = area.selectionStart;
+                    const end = area.selectionEnd;
+                    area.setRangeText('\\n', start, end, 'end');
+                    area.dispatchEvent(new InputEvent('input', {bubbles: true, data: '\\n', inputType: 'insertLineBreak'}));
+                    return;
+                }
+                if (!event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey) {
+                    const button = area.closest('.multimodal-textbox').querySelector('.submit-button');
+                    if (button && !button.disabled) button.click();
+                }
+            }, true);
+        }""",
+        )
+        return demo

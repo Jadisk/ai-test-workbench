@@ -1,6 +1,6 @@
 # workbench 架构地图
 
-> 给 AI 迭代用的稳定地图：文件职责、改动类型→最小读取集、事件绑定模板、Gradio DOM 坑。**只写不变的事实**，每轮改了什么看 `UI-CHANGES.md`（最新报告在顶部，历史章节在底部）。
+> 给 AI 迭代用的稳定地图：文件职责、改动类型→最小读取集、事件绑定模板、Gradio DOM 坑。**只写不变的事实**，每轮 UI 改了什么看 `UI-CHANGES.md`，后端改了什么看 `BACKEND-CHANGES.md`（最新报告在顶部，历史概要/遗留在底部）。
 >
 > **坑清单维护规则**：不设定期巡检——坑的过期靠每轮实操自然暴露（如坑 4 即迭代中撞出后改写）。实操中发现条目与现实不符**立即改写**（标注「实测修正」+ 日期），坑被修复消除后删除或并入修复说明；「已证伪的假设」保留记录（避免后人重走排查弯路）；新坑按域归类（DOM/行为/frozen/观测）。
 
@@ -10,6 +10,7 @@
 launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
   ├─ Windows 命名互斥量 + EnumWindows：重复启动只激活已有窗口，不创建第二个窗口
   └─ app.py（FastAPI + Gradio 挂载于 /；纯服务模式入口 python -m workbench.app）
+       ├─ standard.py（标准资产显式选择、清单解析、目录与链接边界校验；frozen 模式不导入根仓库 src）
        ├─ config.py（PROJECT_ROOT 锚定项目根、SKILL 注册表、prompt 构造、路径常量）
        ├─ auth.py（回环监听、Host/Origin 校验、Cookie/Bearer 会话授权）
        ├─ chat_history.py（SQLite 本地会话与消息存储，按会话级联删除）
@@ -31,7 +32,7 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 - Qoder 使用 `qodercn-agent-sdk`，`cwd` 固定为 `config.PROJECT_ROOT`；模型值为 `__account_default__` 时传 `model=None`，由账号默认模型处理，不从 Desktop 私有数据库读取当前选择或历史会话。
 - Windows 下 Qoder SDK 版本探测与 CLI 主进程通过注入的 `SubprocessCLITransport` 子类使用 `CREATE_NO_WINDOW`；该子类依赖 SDK 内部 transport，升级 SDK 时须复核。版本探测终止与回收有界；停止与模型目录超时均有界取消，断开与 fallback 清理共用 deadline，已连接客户端不重复关闭 transport，早期连接失败仍清理认证临时文件。Claude/Qoder 子进程仍存活或清理超时时记录 `cleanup_unknown`，保持 `running`、保留执行器句柄与 agent 互斥锁，允许 Stop 重试；只有确认执行器已退出才复位并释放，且锁由工作线程或 Stop 单所有者释放，避免双重释放。
 - Qoder 认证按 `auto` / `env` / `cli` 配置解析，只使用环境变量 PAT 或 CLI 登录态；令牌不进入任务元数据、日志、URL 或 UI。错误与 stderr 在输出前脱敏。
-- `QoderStream` 每个轮次在守护线程内运行 `asyncio`，通过队列输出统一事件；`ResultMessage.total_credits` 用于 Credits 展示，`model_usage` 与 `total_credits` 随普通聊天 assistant 轮次写入聊天日志，供模型归因核查。停止会取消 SDK 任务并断开客户端；已请求停止但尚未连接的轮次不得再发起模型调用。
+- `QoderStream` 每个轮次在守护线程内运行 `asyncio`，通过队列输出统一事件；`model_usage` 与 `total_credits` 随普通聊天 assistant 轮次写入聊天日志，供模型归因核查。聊天状态行不展示每轮 Credits，Credits 控件仍显示账号额度并使用整数格式；键位提交由前端处理，后端不新增聊天提交 API。停止会取消 SDK 任务并断开客户端；已请求停止但尚未连接的轮次不得再发起模型调用。
 - 模型目录与额度通过 `fetch_catalog()` 读取；该操作不提交对话 prompt。CLI 认证模式先用 `status -o json` 做有界登录预检，再由同一个 SDK 会话调用 `get_available_models()` 与 `get_usage_info()`；目录会话显式使用 `setting_sources=[]` 隔离文件系统设置，连接预算覆盖 CLI 冷启动，额度 RPC 单独短超时且失败不抹掉已获取模型。frozen 包必须同时收集 `qodercn_agent_sdk`、其依赖 `mcp` 和 bundled `qoderclicn.exe`，源码模式通过不能替代 frozen 运行验证。
 
 ## SKILL 路由与产物口径
@@ -60,9 +61,9 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 
 | 文件 | 职责 | 入口 |
 |---|---|---|
-| ui/__init__.py | **全部 CSS**（`_CSS`）、侧边栏、9 视图懒挂载 + `visible` 切换 | `build_ui()` |
-| ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染/Qoder 上下文复制/本地历史恢复与删除/新对话 | `build_chat_panel(timer, active_job, active_view, provider_state, model_state, session_state, provider_control=None, model_control=None)` → `(panel, refs dict)`，refs 含 chatbot/status/msg；session_state 由 build_ui 持有，按 provider 隔离并在供应商切换时重置 |
-| ui/views_gen.py | 测试点分析 / 用例生成 / 脚本生成 | `build_analysis_view` / `build_cases_view` / `build_scripts_view` |
+| ui/__init__.py | **全部 CSS**（`_CSS`）、可滚动侧栏、9 视图懒挂载 + `visible` 切换、`demo.load` 键盘桥接 | `build_ui()` |
+| ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染/本地历史恢复与删除/新对话；Enter / Ctrl+Enter 为前端键位，无上下文按钮，每轮 Credits 不进状态行 | `build_chat_panel(timer, active_job, active_view, provider_state, model_state, session_state, provider_control=None, model_control=None)` → `(panel, refs dict)`，refs 含 chatbot/status/msg；session_state 由 build_ui 持有，按 provider 隔离并在供应商切换时重置 |
+| ui/views_gen.py | 测试点分析 / 用例生成 / 脚本生成；三个页面均显式选择标准文件 | `build_analysis_view` / `build_cases_view` / `build_scripts_view` |
 | ui/views_ops.py | 脚本运行 / 结果报告 / 项目上下文 | `build_runner_view` / `build_reports_view` / `build_context_view` |
 | ui/views_mutation.py | 变异绑定门禁、运行/停止、历史与证据图 | `build_mutation_view(timer)` |
 | ui/views_review.py | 六台账快照、批准输入预览、草稿生成与独立登记 | `build_review_view(timer)` |
@@ -127,6 +128,8 @@ btn.click(_make_switch(idx), outputs=[*view_groups, *sidebar_buttons]).success(f
 24. **Gradio 隐藏组件与 flex 子表单的尺寸约束**（2026-11-30 v2.3 实证）：`visible=False` 的 Row 及其子组件不会进入当前 DOM，不能用 Playwright 的隐藏元素计数证明按钮仍在页面上；应分别用构建结构测试与可见性测试。flex column 内的组件外层 `.form` 默认 `flex: 0 0 auto`，会按内容撑宽，单设 `min-width: 0` 不足；模块直接子项与表单需 `width: 100%; min-width: 0; box-sizing: border-box`。窄屏双列空间不足时用普通类选择器的 `@media` 将行改为纵向并让两列各自 `overflow-y: auto`；本轮已实测普通类媒体查询生效（与坑 16 的 `:root` 变量限制不矛盾）。
 25. **Gradio 回调返回值数量必须与 `outputs` 声明严格一致**（2026-11-30 v2.8 实证）：Timer 回调比 `outputs` 多返回一项时，Gradio 只发 `UserWarning` 并静默忽略尾部输出，不抛异常。若尾部是历史下拉刷新，任务状态会正常结束但列表不更新；构建结构测试应同时断言回调返回长度与事件 `outputs` 长度，浏览器验收再验证终态后的控件刷新。
 26. **跨进程激活 WebView2 窗口必须排除同标题代理窗口**（2026-11-30 v2.8 实证）：`FindWindowW` / `FindWindowExW` 按标题可能只枚举到大量 `Windows.Internal.Shell.TabProxyWindow`，它们尺寸仅 136×38，激活后真实主窗口仍保持最小化。应使用 `EnumWindows` 枚举顶层窗口，同时匹配标题与 pywebview 主窗口的 `WindowsForms10.Window.*` 类名，并校验可见性。恢复动作使用 `ShowWindowAsync(SW_RESTORE)` 加 `PostMessageW(WM_SYSCOMMAND, SC_RESTORE)`，避免同步 `ShowWindow` 跨进程卡住，并验证原窗口句柄不变、主窗口数量不增加、第二个进程退出、最小化状态解除。
+27. **Gradio 5.50 多行 Textbox 的 Enter 与 Shift+Enter 行为相反于常见编辑框**（2026-11-30 v2.9 确认）：多行 Textbox 中 Shift+Enter 会提交，普通 Enter 不提交。工作台聊天 Enter / Ctrl+Enter 键位由 `ui/__init__.py` 的 `demo.load` 键盘桥接在前端处理；浏览器验收须同时检查两种按键及其 `preventDefault` 效果，不能只验证 Python submit 回调。
+28. **`demo.load` 中的 JavaScript 必须在 Blocks 上下文内执行**（2026-11-30 v2.9 确认）：为 Blocks 注册 `load` 事件并传入 JS 时，JS 函数必须定义在该 Blocks 上下文内；在 Blocks 外定义的普通 JavaScript 函数不会随 load 调用执行，表现为键盘桥接静默失效。回归应断言实际按键行为，而不只断言函数或事件已注册。
 
 ## 验证惯例
 
@@ -134,7 +137,7 @@ btn.click(_make_switch(idx), outputs=[*view_groups, *sidebar_buttons]).success(f
 - 服务在验证脚本内以 **7861 端口**线程启动（避免与运行中的 7860 实例冲突）；`config.PORT = 7861` 必须在 `import workbench.app` 之前。
 - 临时验证脚本放 `debug/scratch/workbench/`，成功后删除（**不保留上轮整脚本**——断言绑定当轮改动必过期；样板骨架在下方，每轮复制 + 写当轮断言）。
 - frozen exe 若在导入 Gradio 时报 `httpx.InvalidURL: Invalid port: ':1]'`，检查 `app.py` 是否在导入 Gradio 前执行 `normalize_no_proxy()`（坑 19）；验证时保持宿主代理环境不变。
-- 改动完成后更新 `UI-CHANGES.md`：本轮报告置顶 + 上轮收编历史章节（保留踩坑记录的引用价值）。
+- 改动完成后更新 `UI-CHANGES.md` 与 `BACKEND-CHANGES.md`：按职责保留当前版本详报，更早轮次压缩为历史简报；稳定事实与通用坑回流本文。
 
 ### 标准验证骨架（每轮复制此样板，只写当轮断言）
 
