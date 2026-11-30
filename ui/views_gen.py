@@ -24,7 +24,7 @@ from .common import (
 
 def _standard_points_text() -> str:
     try:
-        return read_text(load_standard_page(root=config.PROJECT_ROOT)["test_points"])
+        return read_text(load_standard_page(root=config.PROJECT_ROOT, required=("test_points",))["test_points"])
     except StandardError as exc:
         return f"（{exc}）"
 
@@ -49,7 +49,7 @@ def build_analysis_view(timer: gr.Timer, provider_state: gr.State, model_state: 
     with gr.Group(visible=False, elem_classes=["analysis-view", "view-panel"]) as view:
         gr.Markdown(
             "### 测试点分析　选择 `pipeline/01-screenshots/` 中的截图（单选），"
-            "输出候选测试点到 `pipeline/candidates/02-test-points/`。"
+            "生成后自动同步标准测试点与 `pipeline/standard.json`。"
         )
         with gr.Row():
             with gr.Column(scale=1, elem_classes=["analysis-controls", "scroll-area"]):
@@ -122,7 +122,7 @@ def build_cases_view(timer: gr.Timer, provider_state: gr.State, model_state: gr.
     with gr.Group(visible=False, elem_classes=["cases-view", "view-panel"]) as view:
         gr.Markdown(
             "### 用例生成　默认读取最新标准版测试点，"
-            "生成标准 12 列候选用例 Excel 到 `pipeline/candidates/03-test-cases/`。"
+            "生成后自动同步标准用例与 `pipeline/standard.json`。"
         )
         with gr.Row():
             with gr.Column(scale=1):
@@ -171,7 +171,7 @@ def build_scripts_view(timer: gr.Timer, provider_state: gr.State, model_state: g
     with gr.Group(visible=False, elem_classes=["cases-view", "scripts-view", "view-panel"]) as view:
         gr.Markdown(
             "### 脚本生成　解析最新标准版用例，"
-            "按编号前缀路由 script-func / script-ui / script-perf 生成 pytest 候选脚本到 `pipeline/04-test-scripts/.candidates/`。"
+            "按编号前缀路由 script-func / script-ui / script-perf，draft 通过后自动同步标准脚本与清单。"
         )
         with gr.Row():
             with gr.Column(scale=1):

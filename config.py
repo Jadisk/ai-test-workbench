@@ -213,25 +213,30 @@ def build_analysis_prompt(screenshot: str, note: str = "", provider: str = AI_PR
         "请读取 .claude/skills/web-test-analysis/SKILL.md 并严格按其中规范执行测试点分析。\n\n"
         f"本次分析的截图（绝对路径）：{Path(screenshot).resolve()}\n\n"
         f"补充说明：{note.strip() or '无'}\n\n"
-        "先读取 pipeline/standard.json，按 pages[*].released_at 选择最新标准版并比对相同页面的标准测试点。"
-        "同页面必须沿用页面标识和既有编号，只有新增页面才生成新页面标识并申请预留编号。\n"
-        "输出必须落到 pipeline/candidates/02-test-points/ 目录，命名为 {页面标识}_{日期}_vN.md，"
-        "N 从同页面已有候选中选择未占用版本；不得覆盖、改写或发布 pipeline/02-test-points/ 标准资产，"
-        "不得修改 pipeline/standard.json。" + _tail(provider)
+        "先读取 pipeline/standard.json，按 pages[*].released_at 选择最新标准版并比对相同页面的标准测试点；"
+        "补充说明含 page=... 时只比对指定页面。同页面必须沿用页面标识和既有编号，新增编号先 reserve。\n"
+        "候选测试点落到 pipeline/candidates/02-test-points/，命名为 {页面标识}_{日期}_vN.md。"
+        "生成并自检后必须自动执行 python -m src.pipeline_standard sync-test-points，"
+        "--page 传页面标识，--file 传候选文件，--version 传 vN，--source 传本次截图；"
+        "该命令原子更新标准测试点和 standard.json，无需人工发布确认。新页面先同步测试点，用例和脚本后续自动补齐。"
+        "同步失败时保留候选并明确报告，不得声称已更新。" + _tail(provider)
     )
 
 
 def build_cases_prompt(note: str = "", provider: str = AI_PROVIDER, page: str | None = None) -> str:
-    """用例生成：默认读取最新标准版，只输出候选 Excel。"""
-    standard = load_standard_page(_page_from_note(note, page), root=PROJECT_ROOT)
+    """用例生成：默认读取最新标准版，候选生成后自动同步。"""
+    standard = load_standard_page(_page_from_note(note, page), root=PROJECT_ROOT, required=("test_points",))
     return (
         "请读取 .claude/skills/test-case-generation/SKILL.md 并严格按其中规范执行测试用例生成。\n\n"
         f"标准版页面标识：{standard['page']}（{standard['name']}）\n"
         f"输入的标准版测试点文档（绝对路径，只读）：{standard['test_points']}\n\n"
         f"补充说明：{note.strip() or '无'}\n\n"
-        "只读取上述标准版测试点；输出必须落到 pipeline/candidates/03-test-cases/ 目录，"
-        "命名为 {页面标识}_{日期}_vN.xlsx（N 选择同页面未占用版本）。"
-        "不得覆盖、改写或发布 pipeline/03-test-cases/ 标准资产，不得修改 pipeline/standard.json。" + _tail(provider)
+        "只读取上述标准版测试点；候选用例落到 pipeline/candidates/03-test-cases/，"
+        "命名为 {页面标识}_{日期}_vN.xlsx（N 选择同页面未占用版本），新增编号先 reserve。"
+        "生成并自检后必须自动执行 python -m src.pipeline_standard sync-test-cases，"
+        "--page 传页面标识，--file 传候选 Excel，--version 传 vN；"
+        "该命令原子更新标准用例、已自动化状态和 standard.json，无需人工发布确认。"
+        "同步失败时保留候选并明确报告，不得声称已更新。" + _tail(provider)
     )
 
 
@@ -262,7 +267,12 @@ def build_script_prompt(case_ids: str, limit: int = 0, provider: str = AI_PROVID
         ".agents/skills/script-common/references/script-generation-findings.md，"
         "按通用规则/B 站知识/上游预期/无需回流分类；AI 只提出维护候选，不自动修改 SKILL，"
         "噪音白名单和性能基线必须等待用户确认。\n"
-        "只读取上述标准版用例，不得回填或修改标准 Excel、pipeline/04-test-scripts/ 标准脚本，"
-        "不得修改 pipeline/standard.json；脚本必须引用标准用例来源。" + _tail(provider)
+        "只读取上述标准版用例；脚本 docstring 必须引用 pipeline/03-test-cases/{页面标识}.xlsx。"
+        "每个脚本 draft 通过后，立即用 python -m src.pipeline_standard sync-scripts 自动同步："
+        "--page 传页面标识，--script-dir 传 pipeline/04-test-scripts/.candidates/，"
+        "--case 传对应用例编号（多个通过脚本可重复 --case）。"
+        "该命令原子更新标准脚本、标准 Excel 的已自动化状态和 standard.json，无需人工发布确认；"
+        "同步成功后删除本次已同步的候选脚本。draft 未通过的脚本不得同步。"
+        "同步失败时保留候选并明确报告，不得声称已更新。" + _tail(provider)
     )
     return prompt

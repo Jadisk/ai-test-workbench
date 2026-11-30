@@ -21,11 +21,11 @@ def _released_at(value: object, page_id: str) -> datetime:
         raise StandardError(f"标准版页面 released_at 非法：{page_id}") from exc
 
 
-def load_standard_page(page: str | None = None, *, root: Path | None = None) -> dict:
-    """返回最新（或指定）页面的 id/name 与标准测试点、用例绝对路径。
-
-    页面可按标识或唯一名称指定；缺失清单、页面、路径或资产均抛出明确错误。
-    """
+def load_standard_page(
+    page: str | None = None, *, root: Path | None = None,
+    required: tuple[str, ...] = ("test_points", "test_cases"),
+) -> dict:
+    """返回最新（或指定）页面的 id/name 与要求阶段的标准资产绝对路径。"""
     root = (root or Path(__file__).resolve().parent.parent).resolve()
     registry = root / "pipeline" / "standard.json"
     if not registry.is_file():
@@ -50,13 +50,15 @@ def load_standard_page(page: str | None = None, *, root: Path | None = None) -> 
                 raise StandardError(f"标准版页面不存在或名称不唯一：{selected}")
             page_id = matches[0]
     else:
+        eligible = [
+            key for key, value in pages.items()
+            if isinstance(value, dict) and all(isinstance(value.get(stage), dict) for stage in required)
+        ]
+        if not eligible:
+            raise StandardError(f"尚未存在包含 {'/'.join(required)} 的标准版页面")
         page_id = max(
-            pages,
-            key=lambda key: (
-                _released_at(pages[key].get("released_at"), key)
-                if isinstance(pages[key], dict) else _released_at(None, key),
-                key,
-            ),
+            eligible,
+            key=lambda key: (_released_at(pages[key].get("released_at"), key), key),
         )
 
     record = pages[page_id]
@@ -64,7 +66,9 @@ def load_standard_page(page: str | None = None, *, root: Path | None = None) -> 
         raise StandardError(f"标准版页面缺少名称：{page_id}")
     _released_at(record.get("released_at"), page_id)
     result = {"page": page_id, "name": record["name"]}
-    for key in ("test_points", "test_cases"):
+    for key in required:
+        if key not in {"test_points", "test_cases"}:
+            raise StandardError(f"未知标准版阶段：{key}")
         asset = record.get(key)
         relative = asset.get("path") if isinstance(asset, dict) else None
         if not isinstance(relative, str) or not relative.strip():
