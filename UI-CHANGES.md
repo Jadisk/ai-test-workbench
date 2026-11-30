@@ -1,3 +1,28 @@
+# 工作台迭代报告（第二十二轮 · 单实例窗口与本地聊天历史 · 2026-11-30 · v2.8）
+
+> 本轮目标：重复双击只激活已有原生窗口；聊天视图增加本地历史、恢复、删除和新对话；历史只保存在工作台项目内，不读取或同步 Qoder Desktop 私有会话。
+
+## 本轮改了什么
+
+1. `launcher.py` 增加 Windows 命名互斥量、窗口查找与激活：第二个 launcher 只恢复并激活已有窗口，不创建第二个原生窗口；通过 `EnumWindows` 同时匹配标题与 `WindowsForms10.Window.*` 类名，排除 WebView2 的同标题 `TabProxyWindow`，使用非阻塞恢复消息避免跨进程 `ShowWindow` 卡住，窗口租约与后台服务常驻解耦，窗口创建失败不会永久占住互斥量。
+2. 新增 `chat_history.py`，使用 SQLite 保存会话与完整消息；消息唯一键保证普通聊天和 SKILL 任务重复写入幂等，删除会话级联删除消息。
+3. 聊天历史数据库固定落 `workbench/data/chat_history.sqlite3`，位于项目内而非 frozen 包目录，避免重新打包替换 dist 时丢失。
+4. 聊天视图顶部新增历史对话下拉、新对话和删除按钮；恢复历史同时恢复供应商、模型与 Agent 会话 ID，流式聊天或 SKILL 运行期间禁止切换、删除和新建。
+5. 普通聊天与 SKILL 任务均持久化用户/助手消息；任务结束后刷新历史列表。修复 Timer 回调返回 10 项但只声明 9 项输出、导致尾部历史刷新被 Gradio 静默忽略的问题。
+6. PyInstaller 隐藏导入补充 `workbench.chat_history`，并新增启动器、存储、聊天事件与真实浏览器回归。
+
+## 验证结论
+
+- 工作台非浏览器回归：97 passed、9 deselected；聊天、历史、启动器与 Qoder 专项回归 36 passed；根仓库完整非浏览器回归 410 passed、4 skipped、9 deselected。
+- 源码真实浏览器验收通过：发送落历史、恢复供应商/模型、新对话、删除，以及 1120×640 / 933×533 两档窄屏无横向溢出、发送按钮均在视口内，`page_errors=[]`。
+- 源码与正式 frozen 包单实例窗口验收通过：最小化后重复启动，第二个进程退出码为 0，原主窗口句柄不变、主窗口数量保持 1 且最小化解除；证据为 `debug/scratch/workbench/single-window-frozen-v2.8.json`。
+- 正式 frozen 包本地历史链路验收通过：历史恢复、新对话、删除与 1120×640 布局均通过，`page_errors=[]`；证据为 `debug/screenshots/workbench/chat-history-frozen-v2.8.png` 与 `debug/scratch/workbench/chat-history-frozen-v2.8.json`。
+- PyInstaller 6.22.3 `--clean` 正式构建通过，产物位于 `workbench/dist/测试工作台/`，exe SHA-256 为 `f2a1f70b1f51d4cf2b95ee58a2884c126166cbf4dfaccd2ae5f892216dbf3279`；旧包备份为 `debug/scratch/backups/测试工作台-v2.8-before-tabproxy-fix.exe`。
+- 工作台浏览器回归：8 passed、1 failed；唯一失败为既有变异任务协作停止项出现 `cleanup_unknown`，本轮未改动其保守清理判定。
+- 未发起真实计费对话；浏览器发送使用 fake stream，只验证本地历史链路。
+
+---
+
 # 工作台迭代报告（第二十一轮 · 生成后自动同步标准版 · 2026-11-30 · v2.7）
 
 > 本轮目标：测试点、用例、脚本生成完成后自动更新对应标准资产和 `pipeline/standard.json`，取消人工发布确认；新页面按阶段逐步补齐。

@@ -57,13 +57,15 @@ FILE_REVIEW_LEDGER = PROJECT_ROOT / "optimization-ledger" / "review-ledger.md"
 FILE_CLAUDE_MD = PROJECT_ROOT / "CLAUDE.md"
 
 # ---------------------------------------------------------------------------
-# 工作台自身数据目录（任务记录 / 日志 / junit 报告，本地 JSON 文件存储，无数据库）
+# 工作台自身运行数据目录（任务记录 / 日志 / junit 报告）
 # ---------------------------------------------------------------------------
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DIR_JOBS = DATA_DIR / "jobs"
 DIR_JOB_LOGS = DATA_DIR / "logs"
 DIR_REPORTS = DATA_DIR / "reports"
 DIR_REVIEW_RECEIPTS = DATA_DIR / "review-receipts"
+# 聊天历史放项目内稳定路径，避免重建 dist 时丢失
+FILE_CHAT_HISTORY = PROJECT_ROOT / "workbench" / "data" / "chat_history.sqlite3"
 
 # ---------------------------------------------------------------------------
 # 可执行命令

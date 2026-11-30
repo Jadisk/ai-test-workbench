@@ -37,6 +37,9 @@ body { overflow: hidden; }
 .chat-view { height: 100%; }
 .chat-view .styler { display: flex; flex-direction: column; height: 100%; }
 .chat-view .chat-fill { flex: 1 1 auto; min-height: 120px; }
+.chat-view .chat-history { flex-shrink: 0; gap: 8px; }
+.chat-view .chat-history .gr-dropdown { min-width: 0; }
+.chat-view .chat-history .gr-button { margin: 0; }
 /* 聊天输入框：前端 autoresize 按内容把 textarea 内联 height 撑到 max_lines(12) 封顶（~255px），
    弹性布局余量不足时会把组件底部发送/贴文件按钮顶出视口（小窗口/DPI 缩放下更易触发）。
    max-height 与内联 height 独立生效（实际渲染高 = min，无需 !important），超限后 textarea
@@ -242,6 +245,7 @@ def build_ui() -> gr.Blocks:
             with gr.Column(scale=7, elem_classes="workspace"):
                 view_chat, _chat_refs = chat.build_chat_panel(
                     timer, active_job, active_view, provider_state, model_state, session_state,
+                    provider_dd, model_dd,
                 )
                 analysis = views_gen.build_analysis_view(timer, provider_state, model_state)
                 cases = views_gen.build_cases_view(timer, provider_state, model_state)

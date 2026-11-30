@@ -8,14 +8,22 @@
 
 ```
 launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
+  ├─ Windows 命名互斥量 + EnumWindows：重复启动只激活已有窗口，不创建第二个窗口
   └─ app.py（FastAPI + Gradio 挂载于 /；纯服务模式入口 python -m workbench.app）
        ├─ config.py（PROJECT_ROOT 锚定项目根、SKILL 注册表、prompt 构造、路径常量）
        ├─ auth.py（回环监听、Host/Origin 校验、Cookie/Bearer 会话授权）
+       ├─ chat_history.py（SQLite 本地会话与消息存储，按会话级联删除）
        ├─ jobs.py（JobManager：agent/pytest/变异/评审任务互斥、停止升级、日志与原子持久化）
        ├─ mutation_service.py / review_service.py（固定入口子进程、状态协议、证据回读）
        ├─ qoder_api.py / claude_api.py / pytest_api.py（Qoder CN SDK / Claude CLI / pytest 执行适配）
        └─ ui/__init__.py build_ui()（组装全部 UI）
 ```
+
+## 窗口与本地聊天历史
+
+- `launcher.py` 的窗口租约只覆盖原生窗口打开期间；重复启动通过 Windows 命名互斥量发现已有实例，并用 `EnumWindows` 同时匹配窗口标题与 `WindowsForms10.Window.*` 类名，跳过 WebView2 的同标题代理窗口，再以 `ShowWindowAsync(SW_RESTORE)` / `WM_SYSCOMMAND(SC_RESTORE)` / `SetForegroundWindow` 激活主窗口。窗口关闭后租约释放，服务是否常驻由 `WORKBENCH_KEEP_ALIVE` 控制，与防重复窗口解耦。
+- `chat_history.py` 使用标准库 `sqlite3`，数据库为 `config.FILE_CHAT_HISTORY`（默认 `workbench/data/chat_history.sqlite3`）。`conversations` 保存供应商、Agent 会话、标题和模型；`messages` 以 `(conversation_id, turn_id, seq)` 唯一约束保证任务结果重复写入幂等，删除会话通过外键级联删除消息。
+- 聊天历史仅属于工作台本地，不读取 Qoder Desktop 私有会话数据库或协议，也不向 Desktop 同步。恢复历史同时恢复供应商、模型与 Agent 会话 ID；流式聊天或 SKILL 任务运行期间禁止切换、删除历史或新建对话。
 
 ## AI 供应商适配
 
@@ -53,7 +61,7 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 | 文件 | 职责 | 入口 |
 |---|---|---|
 | ui/__init__.py | **全部 CSS**（`_CSS`）、侧边栏、9 视图懒挂载 + `visible` 切换 | `build_ui()` |
-| ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染/Qoder 上下文复制 | `build_chat_panel(timer, active_job, active_view, provider_state, model_state, session_state)` → `(panel, refs dict)`，refs 含 chatbot/status/msg；session_state 由 build_ui 持有，按 provider 隔离并在供应商切换时重置 |
+| ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染/Qoder 上下文复制/本地历史恢复与删除/新对话 | `build_chat_panel(timer, active_job, active_view, provider_state, model_state, session_state, provider_control=None, model_control=None)` → `(panel, refs dict)`，refs 含 chatbot/status/msg；session_state 由 build_ui 持有，按 provider 隔离并在供应商切换时重置 |
 | ui/views_gen.py | 测试点分析 / 用例生成 / 脚本生成 | `build_analysis_view` / `build_cases_view` / `build_scripts_view` |
 | ui/views_ops.py | 脚本运行 / 结果报告 / 项目上下文 | `build_runner_view` / `build_reports_view` / `build_context_view` |
 | ui/views_mutation.py | 变异绑定门禁、运行/停止、历史与证据图 | `build_mutation_view(timer)` |
@@ -117,6 +125,8 @@ btn.click(_make_switch(idx), outputs=[*view_groups, *sidebar_buttons]).success(f
 22. **frozen 评审入口依赖 `openai` SDK**（2026-11-29 v2.0 实证）：`src/bailian_client.py` 由固定入口动态加载，frozen 包必须收集 `openai`；只在源码环境测试无法发现漏打包，打包后需验证评审服务可加载。
 23. **Gradio SSE 长连接会阻止 Uvicorn 默认停机**（2026-11-29 v2.0 实证）：仅设置 `should_exit` 会停在 `Waiting for connections to close`。`app.py` 与 `launcher.py` 均须设置 `timeout_graceful_shutdown=5`，宽限后允许取消 SSE 任务并以退出码 0 结束；停机后的宽限取消日志与停机前运行时 Traceback 应区分验收。
 24. **Gradio 隐藏组件与 flex 子表单的尺寸约束**（2026-11-30 v2.3 实证）：`visible=False` 的 Row 及其子组件不会进入当前 DOM，不能用 Playwright 的隐藏元素计数证明按钮仍在页面上；应分别用构建结构测试与可见性测试。flex column 内的组件外层 `.form` 默认 `flex: 0 0 auto`，会按内容撑宽，单设 `min-width: 0` 不足；模块直接子项与表单需 `width: 100%; min-width: 0; box-sizing: border-box`。窄屏双列空间不足时用普通类选择器的 `@media` 将行改为纵向并让两列各自 `overflow-y: auto`；本轮已实测普通类媒体查询生效（与坑 16 的 `:root` 变量限制不矛盾）。
+25. **Gradio 回调返回值数量必须与 `outputs` 声明严格一致**（2026-11-30 v2.8 实证）：Timer 回调比 `outputs` 多返回一项时，Gradio 只发 `UserWarning` 并静默忽略尾部输出，不抛异常。若尾部是历史下拉刷新，任务状态会正常结束但列表不更新；构建结构测试应同时断言回调返回长度与事件 `outputs` 长度，浏览器验收再验证终态后的控件刷新。
+26. **跨进程激活 WebView2 窗口必须排除同标题代理窗口**（2026-11-30 v2.8 实证）：`FindWindowW` / `FindWindowExW` 按标题可能只枚举到大量 `Windows.Internal.Shell.TabProxyWindow`，它们尺寸仅 136×38，激活后真实主窗口仍保持最小化。应使用 `EnumWindows` 枚举顶层窗口，同时匹配标题与 pywebview 主窗口的 `WindowsForms10.Window.*` 类名，并校验可见性。恢复动作使用 `ShowWindowAsync(SW_RESTORE)` 加 `PostMessageW(WM_SYSCOMMAND, SC_RESTORE)`，避免同步 `ShowWindow` 跨进程卡住，并验证原窗口句柄不变、主窗口数量不增加、第二个进程退出、最小化状态解除。
 
 ## 验证惯例
 
