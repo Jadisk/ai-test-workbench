@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 from .auth import create_session_token, is_loopback_host
+from .standard import load_standard_page
 
 # ---------------------------------------------------------------------------
 # 项目根目录与产物目录
@@ -197,41 +199,58 @@ def build_skill_prompt(skill_key: str, task_desc: str, provider: str = AI_PROVID
     )
 
 
+def _page_from_note(note: str, page: str | None = None) -> str | None:
+    """显式 page 优先；否则从补充说明解析 page=标识 / 页面：标识。"""
+    if page and page.strip():
+        return page.strip()
+    match = re.search(r"(?:\bpage\b|页面(?:标识|ID|id)?)\s*[:=：]\s*([a-z][a-z0-9_]*)", note, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
 def build_analysis_prompt(screenshot: str, note: str = "", provider: str = AI_PROVIDER) -> str:
     """测试点分析：web-test-analysis SKILL，显式指定本次分析的截图（单张）。"""
     return (
         "请读取 .claude/skills/web-test-analysis/SKILL.md 并严格按其中规范执行测试点分析。\n\n"
         f"本次分析的截图（绝对路径）：{Path(screenshot).resolve()}\n\n"
         f"补充说明：{note.strip() or '无'}\n\n"
-        "输出必须落到 pipeline/02-test-points/ 目录，命名遵循 SKILL 规范（页面标识_日期_版本号）。" + _tail(provider)
+        "先读取 pipeline/standard.json，按 pages[*].released_at 选择最新标准版并比对相同页面的标准测试点。"
+        "同页面必须沿用页面标识和既有编号，只有新增页面才生成新页面标识并申请预留编号。\n"
+        "输出必须落到 pipeline/candidates/02-test-points/ 目录，命名为 {页面标识}_{日期}_vN.md，"
+        "N 从同页面已有候选中选择未占用版本；不得覆盖、改写或发布 pipeline/02-test-points/ 标准资产，"
+        "不得修改 pipeline/standard.json。" + _tail(provider)
     )
 
 
-def build_cases_prompt(point_md: str, note: str = "", provider: str = AI_PROVIDER) -> str:
-    """用例生成：test-case-generation SKILL。"""
+def build_cases_prompt(note: str = "", provider: str = AI_PROVIDER, page: str | None = None) -> str:
+    """用例生成：默认读取最新标准版，只输出候选 Excel。"""
+    standard = load_standard_page(_page_from_note(note, page), root=PROJECT_ROOT)
     return (
         "请读取 .claude/skills/test-case-generation/SKILL.md 并严格按其中规范执行测试用例生成。\n\n"
-        f"输入的测试点文档（绝对路径）：{Path(point_md).resolve()}\n\n"
+        f"标准版页面标识：{standard['page']}（{standard['name']}）\n"
+        f"输入的标准版测试点文档（绝对路径，只读）：{standard['test_points']}\n\n"
         f"补充说明：{note.strip() or '无'}\n\n"
-        "输出必须落到 pipeline/03-test-cases/ 目录，命名遵循 SKILL 规范。" + _tail(provider)
+        "只读取上述标准版测试点；输出必须落到 pipeline/candidates/03-test-cases/ 目录，"
+        "命名为 {页面标识}_{日期}_vN.xlsx（N 选择同页面未占用版本）。"
+        "不得覆盖、改写或发布 pipeline/03-test-cases/ 标准资产，不得修改 pipeline/standard.json。" + _tail(provider)
     )
 
 
-def build_script_prompt(xlsx: str, case_ids: str, limit: int = 0, provider: str = AI_PROVIDER) -> str:
-    """脚本生成：统一经 script-common 路由到 FUNC/UI/PERF 子技能。
+def build_script_prompt(case_ids: str, limit: int = 0, provider: str = AI_PROVIDER, page: str | None = None) -> str:
+    """脚本生成：默认读取最新标准版，统一经 script-common 路由到 FUNC/UI/PERF 子技能。
 
     case_ids 为逗号分隔编号或 ALL（全量模式）；limit 为可选数量上限（0 = 不限）。
     入选、跳过与回填规则以 script-common 为准，工作台不另造口径。
     """
-    xlsx_path = Path(xlsx).resolve()
+    standard = load_standard_page(page, root=PROJECT_ROOT)
     ids_line = "ALL（全量模式：按 script-common 规则选取候选）" if case_ids.strip().upper() == "ALL" else case_ids.strip()
     prompt = (
         "请执行自动化脚本生成：\n"
         "1. 先读取 .claude/skills/script-common/SKILL.md，严格按共有判据完成预检、路由与流程；\n"
         "2. 再按用例编号前缀读取对应子技能：FUNC → script-func，UI → script-ui，PERF → script-perf；\n"
         "3. 子技能只补充类型专有动作，不得绕过 script-common 的命名、POM、试跑、回填与维护评估真源。\n\n"
-        f"测试用例 Excel（绝对路径）：{xlsx_path}\n"
-        "脚本输出目录：pipeline/04-test-scripts/。\n"
+        f"标准版页面标识：{standard['page']}（{standard['name']}）\n"
+        f"测试用例 Excel（标准版绝对路径，只读）：{standard['test_cases']}\n"
+        "脚本输出目录：pipeline/04-test-scripts/.candidates/。\n"
         f"本次要实现的用例编号：{ids_line}\n"
     )
     if limit and limit > 0:
@@ -243,6 +262,7 @@ def build_script_prompt(xlsx: str, case_ids: str, limit: int = 0, provider: str 
         ".agents/skills/script-common/references/script-generation-findings.md，"
         "按通用规则/B 站知识/上游预期/无需回流分类；AI 只提出维护候选，不自动修改 SKILL，"
         "噪音白名单和性能基线必须等待用户确认。\n"
-        "Excel 只回填自动化状态，不写执行状态或实际结果。" + _tail(provider)
+        "只读取上述标准版用例，不得回填或修改标准 Excel、pipeline/04-test-scripts/ 标准脚本，"
+        "不得修改 pipeline/standard.json；脚本必须引用标准用例来源。" + _tail(provider)
     )
     return prompt

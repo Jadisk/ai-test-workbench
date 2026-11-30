@@ -11,6 +11,7 @@ import gradio as gr
 
 from .. import config
 from ..jobs import JobManager, get_job_manager, status_badge
+from ..standard import retired_case_ids
 
 
 def list_files(directory: Path, exts: tuple[str, ...]) -> list[str]:
@@ -119,12 +120,12 @@ def parse_excel_cases(path: str) -> list[dict]:
 
 
 def generated_case_ids() -> set[str]:
-    """扫描 pipeline/04-test-scripts/ 目录，返回已生成脚本的用例编号集合（test_{编号}.py）。"""
+    """返回已生成脚本编号，并排除所有标准版页面已退役的用例编号。"""
     ids: set[str] = set()
-    if not config.DIR_TESTS.exists():
-        return ids
-    for p in config.DIR_TESTS.glob("test_*.py"):
-        ids.add(p.stem[5:])  # 去掉 test_ 前缀
+    if config.DIR_TESTS.exists():
+        for p in config.DIR_TESTS.glob("test_*.py"):
+            ids.add(p.stem[5:])  # 去掉 test_ 前缀
+    ids.difference_update(retired_case_ids(config.PROJECT_ROOT))
     return ids
 
 
