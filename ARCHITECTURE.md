@@ -97,7 +97,7 @@ btn.click(_make_switch(idx), outputs=[*view_groups, *sidebar_buttons]).success(f
 
 1. **Dropdown 标题不是 `<label>` 元素**——按 label 定位下拉不可行；每个视图可见的 `.secondary-wrap` 唯一，直接点它。
 2. Dropdown 的 input **没有 `type` attribute**，`input[type=text]` 选择器永远匹配 0 个。
-3. **Dropdown 加载时自动预选第一项**：点击当前选中项不触发 change（不发 queue/join）；验证切换必须点非 selected 项。连带要求：依赖 change 回填的组件（如文件预览）初始 value 须对齐预选的第一项，否则打开页即空白。
+3. **Dropdown 加载时自动预选第一项**：点击当前选中项不触发 change（不发 queue/join）；验证切换必须点非 selected 项。连带要求：依赖 change 回填的组件（如文件预览）初始 value 须对齐预选的第一项，否则打开页即空白。**初始 choices 为空时，后续 `gr.update(choices=...)` 只补选项，不自动预选**；脚本不要断言 input 必有值，应展开后等待目标 option 可见，再输入精确关键字并按 Enter 选择。
 4. **隐藏视图懒渲染**（实测修正，旧结论「7 视图 DOM 常驻」已过时）：初始只渲染可见视图（聊天），其余 8 视图的 DOM **不存在**；侧边栏点击触发 `visible=True` 事件后才挂载（约 1~2 秒），挂载后常驻。playwright 验证必须**先点侧边栏按钮、再 `wait_for_selector`**，对隐藏视图做 attached 等待永远超时。
 5. **gr.Code 内容渲染在 CodeMirror**（`.cm-content`），不是 `pre code`；各组件标题/内容元素不一致（label/pre/textarea/cm-content 混用），断言按「叶子 block 的 innerText 匹配 + 内部多种内容元素兜底」最稳（叶子 block = 不含嵌套 `.block`）。
 6. Accordion 折叠时内容 DOM 在但 offsetParent 为 null——验证前先展开。

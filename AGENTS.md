@@ -2,10 +2,8 @@
 
 本目录是独立 Git 仓库，负责 FastAPI + Gradio 工作台。根目录全局规则见 [../AGENTS.md](../AGENTS.md)；本文件只补充工作台专属约束，不重复全局规则。
 
-## 适用范围与冻结边界
+## 适用范围与项目上下文
 
-- 工作台业务默认冻结；仅 `notes-给人读一般不读/plans/工作台更新实施计划.md` 已确认的第一至六阶段为一次性例外。其余业务修改一律暂缓并登记到根目录 `workbench-TODO.md`。
-- 目录迁移允许最小路径兼容：目录常量、pytest 目标、提示词和界面路径文案；不得顺带改业务逻辑、UI 行为或扩展功能。
 - 当前项目不保留 `CLAUDE.md`；工作台项目上下文展示 `AGENTS.md`，frozen 项目根优先 `AGENTS.md`、回退 `CLAUDE.md`，API 废弃字段至少保留一个发布周期。
 
 ## 启动
@@ -37,6 +35,7 @@ workbench\dist\测试工作台\测试工作台.exe
 - 变异证据：`mutation-testing/results/`；授权绑定：`mutation-testing/bindings/`。
 - draft 报告：`debug/scripts/`
 - 工作台临时文件：`debug/scratch/workbench/`
+- pytest-benchmark 基准数据：`workbench/.benchmarks/`（由根目录 `pytest.ini` 统一配置）
 
 脚本生成提示词必须先读 `.claude/skills/script-common/SKILL.md`，再由 `script-common` 按 FUNC/UI/PERF 前缀调度子技能；工作台注册表只是快捷入口，不是动态技能发现器。生成期试运行统一带 `--draft`，报告只落 `debug/scripts/`；正式报告由下游执行产生。维护台账位于 `.agents/skills/script-common/references/script-generation-findings.md`。
 

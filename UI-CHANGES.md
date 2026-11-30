@@ -206,6 +206,46 @@
 - 真实 Qoder 登录、模型目录、额度与计费对话仍未验收，继续作为独立受限项保留。
 
 ---
+
+# 工作台迭代报告（第十四轮 · frozen UI 下拉验收 · 2026-11-30 · v2.0.1）
+
+> 本轮目标：闭环 frozen UI 下拉启动、停止和证据图展示；不调用真实百炼，也不改变工作台应用代码。
+
+## 本轮改了什么
+
+1. 根测试 `tests/test_workbench_mutation_browser.py` 新增源码/frozen 共用 Gradio Dropdown 验收，可通过外部服务地址、会话令牌、证据目录和退出开关复测。
+2. 下拉断言改为等待真实 option 出现后精确选择，不再把“刷新后自动预选”误当成刷新成功；初始为空时 Gradio 只补选项，不自动选值。
+3. 协作停止 fixture 增加延迟 adapter 与 5 秒取消宽限，确保停止发生在运行中，并适应 Windows 清理耗时。
+
+## 验证结论
+
+- 源码浏览器回归：5 passed、1 deselected、81 warnings。
+- frozen v2.0.1 实测：1 passed；真实 Gradio 下拉选择后启动，运行至 `adapter_started` 再停止，终态为 `stopped` / `cancelled`，`cleanup_unknown` 未设置，restore 与 close 均 passed。
+- 历史下拉选择新运行后，证据图以 data URI 实际加载，caption 包含 `cancelled` 与 proof SHA-256；`page_errors=[]`。
+- frozen 服务通过页面“退出服务”结束，后台进程退出码 0。证据为 `debug/screenshots/workbench/frozen-dropdown/mutation-dropdown.png` 与 `debug/screenshots/workbench/frozen-dropdown/mutation-dropdown.json`。
+- 真实百炼生成与登记仍未验收，继续作为独立受限项保留。
+
+---
+
+# 工作台迭代报告（第十三轮 · 上下文顺序 · 2026-11-29 · v2.0.1）
+
+> 本轮目标：将“项目上下文”调整为最后一项功能视图，并同步工作台规范与待办状态。
+
+## 本轮改了什么
+
+1. 侧边栏顺序调整为：聊天、测试点分析、用例生成、脚本生成、脚本运行、结果报告、变异测试、回流评审、项目上下文。
+2. 视图切换索引与侧边栏顺序同步调整，项目上下文仍为独立功能视图。
+3. 移除根目录与工作台局部规范中的工作台业务冻结措辞。
+4. 清理工作台待办中的已完成与重复事项，补登真实百炼、frozen UI 下拉启动与停止两项受限验收。
+
+## 验证结论
+
+- 回流评审与视图顺序离线回归：3 passed、2 deselected。
+- 浏览器专项：2 passed、3 deselected；验证九视图实际顺序、项目上下文最后一项且内容可读、无 pageerror。
+- PyInstaller 6.22.3 重新打包成功；frozen v2.0.1 冷启动后侧边栏顺序与源码一致，项目上下文可见，退出码 0。证据为 `debug/scratch/workbench/v2.0.1-context-order.json` 与 `debug/screenshots/workbench/v2.0.1-context-order.png`。
+
+---
+
 # 工作台迭代报告（第十二轮 · 变异与回流 · 2026-11-29 · v2.0）
 
 > 本轮目标：按《工作台更新实施计划》一次性受控例外完成第一至第六阶段，新增变异测试与回流评审，补齐本机安全、任务停止和既有待办；不升级 Gradio，不实现 Qoder 官方会话集成。
