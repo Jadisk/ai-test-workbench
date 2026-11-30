@@ -37,8 +37,8 @@ def _preview_md(preview: dict | None) -> str:
     public = {
         key: preview[key]
         for key in (
-            "inputs", "input_manifest_sha256", "total_text_bytes", "criteria",
-            "blindspot_destination", "skill", "rules", "missing_rule_stages",
+            "inputs", "input_manifest_sha256", "total_text_bytes", "criteria", "skill",
+            "documents", "rules", "missing_rule_stages",
             "registration_ready", "registration_blockers",
         )
     }
@@ -67,7 +67,7 @@ def _draft_md(draft_id: str | None) -> str:
         key: draft.get(key)
         for key in (
             "draft_id", "generated_at", "expires_at", "authorization_order",
-            "authorization_scope", "input_manifest_sha256", "criteria", "skill",
+            "authorization_scope", "input_manifest_sha256", "documents",
             "model", "review", "registration_ready", "registration_blockers",
         )
     }

@@ -172,17 +172,17 @@ class ReviewService:
         except ReviewInputError as exc:
             raise ReviewServiceError(getattr(exc, "code", "invalid_review_input")) from None
         documents = _entry._fixed_documents()
-        stages = {_entry._stage_for_source(item.relative_path) for item in inputs.artifacts}
-        rules, missing = _entry._rule_metadata(stages)
+        rules, missing = _entry._rule_metadata()
         public_documents = {
             key: {field: documents[key][field] for field in ("path", "version", "sha256")}
-            for key in ("criteria", "blindspot_destination", "skill")
+            for key in documents
         }
         return {
             "inputs": [{"path": item.relative_path, "sha256": item.sha256, "kind": item.kind} for item in inputs.artifacts],
             "input_manifest_sha256": inputs.total_sha256,
             "total_text_bytes": sum(len(item.text.encode("utf-8")) for item in inputs.artifacts),
             **public_documents,
+            "documents": public_documents,
             "rules": rules,
             "missing_rule_stages": [row["stage"] for row in rules if not row["exists"] or not row["types"]],
             "registration_ready": not missing,
@@ -249,8 +249,8 @@ class ReviewService:
                 "generated_at": draft.get("generated_at"),
                 "expires_at": draft.get("expires_at"),
                 "authorization_order": draft.get("authorization_order"),
-                "criteria_version": (draft.get("criteria") or {}).get("version") if isinstance(draft.get("criteria"), dict) else None,
-                "skill_version": (draft.get("skill") or {}).get("version") if isinstance(draft.get("skill"), dict) else None,
+                "criteria_version": (draft.get("documents") or {}).get("criteria", {}).get("version") if isinstance(draft.get("documents"), dict) else None,
+                "skill_version": (draft.get("documents") or {}).get("skill", {}).get("version") if isinstance(draft.get("documents"), dict) else None,
                 "item_count": len(review.get("items", [])) if isinstance(review, dict) and isinstance(review.get("items"), list) else None,
                 "registration_ready": draft.get("registration_ready"),
                 "registration_blockers": draft.get("registration_blockers"),
