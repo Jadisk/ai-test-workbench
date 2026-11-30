@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """主面板（聊天中心）：
 
-- 默认即聊天：调起 claude CLI 多轮流式对话（可附截图、@ 引用文件、/ 与 @ 实时联想）
+- 默认即聊天：调起 Qoder CN SDK / Claude CLI 多轮流式对话（可附截图、@ 引用文件、/ 与 @ 实时联想）
 - / 命令快捷发起 SKILL 任务：聊天流精简展示（不刷工具调用，进度走状态行，完成输出概览）
 """
 from __future__ import annotations
@@ -10,7 +10,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from .. import chat_log, claude_api, config
+from .. import chat_log, claude_api, config, qoder_api
 from ..jobs import get_job_manager, status_badge
 from .common import (
     build_candidates,
@@ -62,59 +62,78 @@ def _session_info_md(session_id: str | None) -> str:
     return ""
 
 
-def stream_chat(prompt: str, display_text: str, history: list, session_id: str | None):
-    """公共流式聊天生成器：yield (history, active_job_update, session_id, status_md)。
+def _session_id_for_provider(session_data: dict | None, provider: str) -> str | None:
+    if not isinstance(session_data, dict) or session_data.get("provider") != provider:
+        return None
+    return session_data.get("session_id")
+
+
+def _session_payload(provider: str, session_id: str | None) -> dict | None:
+    return {"provider": provider, "session_id": session_id} if session_id else None
+
+
+def stream_chat(prompt: str, display_text: str, history: list, session_data: dict | None,
+                provider: str = config.AI_PROVIDER, model: str | None = None):
+    """公共流式聊天生成器：yield (history, active_job_update, session_state, status_md)。
 
     普通消息发送共用；工具调用以状态行呈现，不刷进聊天流。
     """
+    session_id = _session_id_for_provider(session_data, provider)
     chat_log.log_turn("user", prompt, session_id)
     history = list(history) + [{"role": "user", "content": display_text}]
-    stream = claude_api.ClaudeStream(prompt, resume_session=session_id)
+    if provider == "qoder":
+        stream = qoder_api.QoderStream(prompt, resume_session=session_id, model=model)
+    else:
+        stream = claude_api.ClaudeStream(prompt, resume_session=session_id)
     reply = ""
     history.append({"role": "assistant", "content": ""})
     tool_note = ""
     # 立即上屏：user 消息 + assistant 占位先出一帧，不等 CLI 冷启动/模型首包（约 10 秒）
-    yield history, gr.update(), session_id, "正在连接 claude…"
+    yield history, gr.update(), _session_payload(provider, session_id), f"正在连接 {provider}…"
     try:
         for event in stream:
             if event["kind"] == "text":
                 reply += event["text"]
                 history[-1] = {"role": "assistant", "content": reply or "…"}
-                yield history, gr.update(), session_id, tool_note
+                yield history, gr.update(), _session_payload(provider, session_id), tool_note
             elif event["kind"] == "tool":
                 detail = f"：{event['detail']}" if event.get("detail") else ""
                 tool_note = f"正在调用 {event['name']}{detail}"
-                yield history, gr.update(value=None), session_id, tool_note
+                yield history, gr.update(value=None), _session_payload(provider, session_id), tool_note
             elif event["kind"] == "tool_error":
                 tool_note = f"⚠ {event.get('name')} 执行出错：{event.get('detail')}"
-                yield history, gr.update(value=None), session_id, tool_note
+                yield history, gr.update(value=None), _session_payload(provider, session_id), tool_note
             elif event["kind"] == "fatal":
                 # 启动级失败进聊天流（状态行/toast 易被忽略），不依赖后续事件
                 history[-1] = {"role": "assistant", "content": f"⚠ {event.get('line', '')}"}
-                yield history, gr.update(value=None), session_id, event.get("line", "")
+                yield history, gr.update(value=None), _session_payload(provider, session_id), event.get("line", "")
             elif event["kind"] == "result":
                 if event.get("text"):
                     reply = event["text"]
                     history[-1] = {"role": "assistant", "content": reply}
                 session_id = event.get("session_id") or session_id
-                cost = event.get("cost_usd")
-                cost_note = f" ｜ 成本 ${cost:.4f}" if isinstance(cost, (int, float)) else ""
+                if provider == "qoder":
+                    usage_note = qoder_api.result_note(event)
+                else:
+                    cost = event.get("cost_usd")
+                    usage_note = f" ｜ 成本 ${cost:.4f}" if isinstance(cost, (int, float)) else ""
                 tool_note = ""
-                yield history, gr.update(value=None), session_id, f"本轮完成{cost_note}"
+                yield history, gr.update(value=None), _session_payload(provider, session_id), f"本轮完成{usage_note}"
             elif event["kind"] == "stderr":
                 tool_note = f"{event['line'][:160]}"
-                yield history, gr.update(value=None), session_id, tool_note
+                yield history, gr.update(value=None), _session_payload(provider, session_id), tool_note
     finally:
         stream.stop()  # 页面取消/异常时终止进程；正常结束时进程已退出，无副作用
 
     chat_log.log_turn("assistant", reply, session_id)
-    yield history, gr.update(value=None), session_id, _session_info_md(session_id)
+    yield history, gr.update(value=None), _session_payload(provider, session_id), _session_info_md(session_id)
 
 
-def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.State) -> tuple[gr.Group, dict]:
+def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.State,
+                     provider_state: gr.State, model_state: gr.State,
+                     session_state: gr.State) -> tuple[gr.Group, dict]:
     """构建聊天主面板，返回 (面板 Group, 组件引用) 供侧边栏切换与外部联动。"""
     with gr.Group(elem_classes=["chat-view"]) as panel:
-        session_state = gr.State(None)
         cursor_state = gr.State(0)  # 任务事件渲染游标（持久）
         chatbot = gr.Chatbot(
             type="messages",
@@ -158,14 +177,16 @@ def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.Stat
         # ---------------------------------------------------------------
         # 发送消息：/ 命令 → SKILL 后台任务；普通消息 → 流式聊天
         # ---------------------------------------------------------------
-        def on_submit(payload: dict, history: list, session_id: str | None):
+        def on_submit(payload: dict, history: list, session_data: dict | None,
+                      provider: str, model: str | None):
             text = (payload.get("text") or "").strip()
             attachments = save_uploaded_images(payload.get("files") or [], config.DIR_CHAT_UPLOADS)
             if not text and not attachments:
-                yield history, gr.update(), session_id, "请输入消息或附上截图"
+                yield history, gr.update(), session_data, "请输入消息或附上截图"
                 return
 
             prompt = _build_prompt_with_attachments(text, attachments)
+            session_id = _session_id_for_provider(session_data, provider)
 
             # / 命令分流：SKILL 任务走 JobManager（聊天流精简渲染）
             command = parse_slash_command(text)
@@ -173,21 +194,22 @@ def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.Stat
                 key, arg = command
                 if key == "__unknown__":
                     known = "、".join(f"/{k}" for k in config.SKILLS)
-                    yield history, gr.update(), session_id, f"未知命令，可用：{known}"
+                    yield history, gr.update(), _session_payload(provider, session_id), f"未知命令，可用：{known}"
                     return
-                task_prompt = config.build_skill_prompt(key, arg)
+                task_prompt = config.build_skill_prompt(key, arg, provider=provider)
                 if attachments:
                     task_prompt += "\n\n" + _build_prompt_with_attachments("", attachments)
                 try:
-                    job = get_job_manager().start_claude(
+                    job = get_job_manager().start_agent(
                         task_prompt, title=f"SKILL·{config.SKILLS[key]['label']}", kind="skill",
+                        provider=provider, model=model,
                     )
                 except RuntimeError as exc:
-                    yield history, gr.update(), session_id, f"启动失败：{exc}"
+                    yield history, gr.update(), _session_payload(provider, session_id), f"启动失败：{exc}"
                     return
                 history = list(history) + [{"role": "user", "content": text}]
                 chat_log.log_turn("user", text, session_id, extra=f"SKILL 任务 {job.id}")
-                yield history, job.id, session_id, f"任务已启动：{job.title}（进度见状态行，完成后输出概览）"
+                yield history, job.id, _session_payload(provider, session_id), f"任务已启动：{job.title}（进度见状态行，完成后输出概览）"
                 return
 
             # 普通消息：@ 引用解析 + 多轮流式对话
@@ -196,11 +218,11 @@ def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.Stat
                 prompt, refs = resolve_refs(prompt)
                 if refs:
                     display_text = text + "\n\n" + "\n".join(f"[引用] {r}" for r in refs)
-            yield from stream_chat(prompt, display_text, history, session_id)
+            yield from stream_chat(prompt, display_text, history, session_data, provider, model)
 
         msg.submit(
             on_submit,
-            inputs=[msg, chatbot, session_state],
+            inputs=[msg, chatbot, session_state, provider_state, model_state],
             outputs=[chatbot, active_job, session_state, status],
             show_progress="hidden",
         )

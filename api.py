@@ -216,6 +216,12 @@ def project_context():
         "claude_exe": claude_exe,
         "claude_error": claude_error,
         "permission_mode": config.CLAUDE_PERMISSION_MODE,
+        "ai_provider": config.AI_PROVIDER,
+        "qoder": {
+            "auth_mode": config.QODERCN_AUTH_MODE,
+            "permission_mode": config.QODERCN_PERMISSION_MODE,
+            "model": config.normalize_model(config.QODERCN_MODEL) or "account_default",
+        },
         "dirs": {
             name: str(path) for name, path in {
                 "test-points": config.DIR_TEST_POINTS,

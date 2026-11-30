@@ -11,11 +11,19 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
   └─ app.py（FastAPI + Gradio 挂载于 /；纯服务模式入口 python -m workbench.app）
        ├─ config.py（PROJECT_ROOT 锚定项目根、SKILL 注册表、prompt 构造、路径常量）
        ├─ auth.py（回环监听、Host/Origin 校验、Cookie/Bearer 会话授权）
-       ├─ jobs.py（JobManager：claude/pytest/变异/评审任务互斥、停止升级、日志与原子持久化）
+       ├─ jobs.py（JobManager：agent/pytest/变异/评审任务互斥、停止升级、日志与原子持久化）
        ├─ mutation_service.py / review_service.py（固定入口子进程、状态协议、证据回读）
-       ├─ claude_api.py / pytest_api.py（子进程调 claude CLI / pytest）
+       ├─ qoder_api.py / claude_api.py / pytest_api.py（Qoder CN SDK / Claude CLI / pytest 执行适配）
        └─ ui/__init__.py build_ui()（组装全部 UI）
 ```
+
+## AI 供应商适配
+
+- `config.AI_PROVIDER` 仅允许 `qoder` / `claude`；聊天、`/` SKILL 和三个生成视图共用顶部供应商与模型状态。任务记录保存 `provider`、`model`、`agent_session_id`，旧 `claude_session_id` 仅作兼容镜像。
+- Qoder 使用 `qodercn-agent-sdk`，`cwd` 固定为 `config.PROJECT_ROOT`；模型值为 `__account_default__` 时传 `model=None`，由账号默认模型处理，不从 Desktop 私有数据库读取当前选择或历史会话。
+- Qoder 认证按 `auto` / `env` / `cli` 配置解析，只使用环境变量 PAT 或 CLI 登录态；令牌不进入任务元数据、日志、URL 或 UI。错误与 stderr 在输出前脱敏。
+- `QoderStream` 每个轮次在守护线程内运行 `asyncio`，通过队列输出统一事件；`ResultMessage.total_credits` 用于 Credits 展示。停止会取消 SDK 任务并断开客户端；已请求停止但尚未连接的轮次不得再发起模型调用。
+- 模型目录与额度通过 `fetch_catalog()` 读取；该操作连接 SDK 但不提交对话 prompt。frozen 包必须同时收集 `qodercn_agent_sdk`、其依赖 `mcp` 和 bundled `qoderclicn.exe`，源码模式通过不能替代 frozen 运行验证。
 
 ## SKILL 路由与产物口径
 
@@ -44,7 +52,7 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 | 文件 | 职责 | 入口 |
 |---|---|---|
 | ui/__init__.py | **全部 CSS**（`_CSS`）、侧边栏、9 视图常驻 + `visible` 切换、跨视图事件链 | `build_ui()` |
-| ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染/Qoder 上下文复制 | `build_chat_panel(timer, active_job, active_view)` → `(panel, refs dict)`，refs 含 chatbot/status/session_state/msg |
+| ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染/Qoder 上下文复制 | `build_chat_panel(timer, active_job, active_view, provider_state, model_state, session_state)` → `(panel, refs dict)`，refs 含 chatbot/status/msg；session_state 由 build_ui 持有，按 provider 隔离并在供应商切换时重置 |
 | ui/views_gen.py | 测试点分析 / 用例生成 / 脚本生成 | `build_analysis_view` / `build_cases_view` / `build_scripts_view` |
 | ui/views_ops.py | 脚本运行 / 结果报告 / 项目上下文 | `build_runner_view` / `build_reports_view` / `build_context_view` |
 | ui/views_mutation.py | 变异绑定门禁、运行/停止、历史与证据图 | `build_mutation_view(timer)` |
@@ -61,7 +69,7 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 | 聊天页行为 | ui/chat.py | ui/__init__.py（CSS）、common.py（联想） |
 | 跨视图联动 | ui/__init__.py + 源视图 + chat.py 的 refs | — |
 | 上下文页配置展示 | views_ops.py | config.py + 被展示的源文件（如 src/corebrowser.py） |
-| 任务行为 / 后端 | jobs.py / claude_api.py / pytest_api.py / mutation_service.py / review_service.py | 视图侧仅 on_start 的返回结构 |
+| 任务行为 / 后端 | jobs.py / qoder_api.py / claude_api.py / pytest_api.py / mutation_service.py / review_service.py | 视图侧仅 on_start 的返回结构 |
 | 窗口 / 启动 / 打包 | launcher.py | app.py、workbench.spec |
 
 ## 事件绑定模板（复用，别发明新形）

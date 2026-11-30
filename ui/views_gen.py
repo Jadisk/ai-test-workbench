@@ -24,7 +24,7 @@ from .common import (
 # ---------------------------------------------------------------------------
 # 测试点分析视图
 # ---------------------------------------------------------------------------
-def build_analysis_view(timer: gr.Timer) -> dict:
+def build_analysis_view(timer: gr.Timer, provider_state: gr.State, model_state: gr.State) -> dict:
     """构建测试点分析视图：单选截图 + 内嵌任务区（含文档预览） + 完善 SKILL 区。"""
     _advice_files = list_choices(config.DIR_TEST_POINTS, (".md",))
     with gr.Group(visible=False) as view:
@@ -66,18 +66,20 @@ def build_analysis_view(timer: gr.Timer) -> dict:
             show_progress="hidden",
         )
 
-        def start_fn(shots, note_text):
+        def start_fn(shots, note_text, provider, model):
             if not shots:
                 return None, "请先选择一张截图"
             try:
-                prompt = config.build_analysis_prompt(shots, note_text or "")
-                job = get_job_manager().start_claude(prompt, title="测试点分析", kind="analysis")
+                prompt = config.build_analysis_prompt(shots, note_text or "", provider=provider)
+                job = get_job_manager().start_agent(
+                    prompt, title="测试点分析", kind="analysis", provider=provider, model=model,
+                )
             except RuntimeError as exc:
                 return None, f"启动失败：{exc}"
             return job.id, f"**{job.title}** 已启动，过程与结果在本页签右侧展示"
 
         btn_start.click(
-            start_fn, inputs=[shots_radio, note],
+            start_fn, inputs=[shots_radio, note, provider_state, model_state],
             outputs=[area["job_id"], area["status_md"]], show_progress="hidden",
         )
 
@@ -140,7 +142,7 @@ def build_analysis_view(timer: gr.Timer) -> dict:
 # ---------------------------------------------------------------------------
 # 用例生成视图
 # ---------------------------------------------------------------------------
-def build_cases_view(timer: gr.Timer) -> dict:
+def build_cases_view(timer: gr.Timer, provider_state: gr.State, model_state: gr.State) -> dict:
     # elem_classes=["cases-view"]：右列弹性布局锚点（预览占满剩余高、单层滚动，见 __init__ CSS）
     with gr.Group(visible=False, elem_classes=["cases-view"]) as view:
         gr.Markdown(
@@ -184,18 +186,20 @@ def build_cases_view(timer: gr.Timer) -> dict:
             outputs=[point_preview], show_progress="hidden",
         )
 
-        def start_fn(point, note_text):
+        def start_fn(point, note_text, provider, model):
             if not point:
                 return None, "请先选择测试点文档"
             try:
-                prompt = config.build_cases_prompt(point, note_text or "")
-                job = get_job_manager().start_claude(prompt, title="用例生成", kind="cases")
+                prompt = config.build_cases_prompt(point, note_text or "", provider=provider)
+                job = get_job_manager().start_agent(
+                    prompt, title="用例生成", kind="cases", provider=provider, model=model,
+                )
             except RuntimeError as exc:
                 return None, f"启动失败：{exc}"
             return job.id, f"**{job.title}** 已启动，过程与结果在本页签右侧展示"
 
         btn_start.click(
-            start_fn, inputs=[point_md, note],
+            start_fn, inputs=[point_md, note, provider_state, model_state],
             outputs=[area["job_id"], area["status_md"]], show_progress="hidden",
         )
 
@@ -205,7 +209,7 @@ def build_cases_view(timer: gr.Timer) -> dict:
 # ---------------------------------------------------------------------------
 # 脚本生成视图
 # ---------------------------------------------------------------------------
-def build_scripts_view(timer: gr.Timer) -> dict:
+def build_scripts_view(timer: gr.Timer, provider_state: gr.State, model_state: gr.State) -> dict:
     with gr.Group(visible=False) as view:
         gr.Markdown(
             "### 脚本生成　选择 `pipeline/03-test-cases/` 用例 Excel，"
@@ -329,7 +333,7 @@ def build_scripts_view(timer: gr.Timer) -> dict:
             outputs=[cases_check], show_progress="hidden",
         )
 
-        def start_fn(xlsx_path, selected_ids, limit, generated):
+        def start_fn(xlsx_path, selected_ids, limit, generated, provider, model):
             """提交生成：已生成的用例不出现在勾选集合，提交时再次强制过滤。"""
             if not xlsx_path:
                 return None, "请先选择测试用例 Excel"
@@ -341,17 +345,19 @@ def build_scripts_view(timer: gr.Timer) -> dict:
             if not selected:
                 return None, "勾选的用例均已生成脚本（不可重复生成）；如需重新生成请先删除 pipeline/04-test-scripts/ 对应脚本"
             ids = ", ".join(selected)
-            prompt = config.build_script_prompt(xlsx_path, ids, int(limit or 0))
+            prompt = config.build_script_prompt(xlsx_path, ids, int(limit or 0), provider=provider)
             title = "脚本生成 " + (selected[0] + (f" 等{len(selected)}条" if len(selected) > 1 else ""))
             try:
-                job = get_job_manager().start_claude(prompt, title=title, kind="scripts")
+                job = get_job_manager().start_agent(
+                    prompt, title=title, kind="scripts", provider=provider, model=model,
+                )
             except RuntimeError as exc:
                 return None, f"启动失败：{exc}"
             note = f"（已跳过 {len(skipped)} 条已生成用例）" if skipped else ""
             return job.id, f"**{job.title}** 已启动{note}，过程与结果在本页签右侧展示"
 
         btn_gen.click(
-            start_fn, inputs=[xlsx_dd, cases_check, limit_num, generated_state],
+            start_fn, inputs=[xlsx_dd, cases_check, limit_num, generated_state, provider_state, model_state],
             outputs=[area["job_id"], area["status_md"]], show_progress="hidden",
         )
 

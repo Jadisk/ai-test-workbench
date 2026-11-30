@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""统一后台任务管理：claude SKILL 任务与 pytest 任务。
+"""统一后台任务管理：AI SKILL 任务与 pytest 任务。
 
 设计要点：
 - 本地 JSON 落盘（workbench/data/jobs/*.json），无数据库；日志实时写入 data/logs/{id}.log
-- 同类任务互斥：claude 任务同时仅 1 个、pytest 任务同时仅 1 个（避免产物目录交叉污染）
-- 工作台重启时将残留 running 状态标记为 interrupted（子进程已随退出死亡）
+- 同类任务互斥：AI 任务同时仅 1 个、pytest 任务同时仅 1 个（避免产物目录交叉污染）
+- 工作台重启时将残留 running 状态标记为 interrupted（执行器已随退出死亡）
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from . import claude_api, config, pytest_api
+from . import claude_api, config, pytest_api, qoder_api
 
 
 def _now() -> str:
@@ -33,15 +33,19 @@ def _ts() -> str:
 class Job:
     """单个后台任务的运行状态（内存 + JSON 双份）。"""
 
-    def __init__(self, kind: str, title: str, meta: Optional[dict] = None):
+    def __init__(self, kind: str, title: str, meta: Optional[dict] = None,
+                 provider: str = "claude", model: str | None = None):
         self.id = f"job_{_ts()}_{uuid.uuid4().hex[:6]}"
-        self.kind = kind              # claude | pytest
+        self.kind = kind              # analysis | cases | scripts | skill | pytest | ...
         self.title = title
         self.status = "running"       # running | done | error | stopped | interrupted
         self.created_at = _now()
         self.finished_at: Optional[str] = None
         self.exit_code: Optional[int] = None
         self.result_text: Optional[str] = None
+        self.provider = provider
+        self.model = model
+        self.agent_session_id: Optional[str] = None
         self.claude_session_id: Optional[str] = None
         self.meta: dict = meta or {}
         # 结构化事件流（仅内存，供聊天主面板渲染工具调用与输出；不落盘）
@@ -76,6 +80,9 @@ class Job:
             "status": self.status, "created_at": self.created_at,
             "finished_at": self.finished_at, "exit_code": self.exit_code,
             "result_text": self.result_text,
+            "provider": self.provider,
+            "model": self.model,
+            "agent_session_id": self.agent_session_id,
             "claude_session_id": self.claude_session_id,
             "meta": self.meta,
         }
@@ -91,8 +98,12 @@ class Job:
         job.finished_at = data.get("finished_at")
         job.exit_code = data.get("exit_code")
         job.result_text = data.get("result_text")
+        job.provider = data.get("provider", "claude")
+        job.model = data.get("model")
+        job.agent_session_id = data.get("agent_session_id") or data.get("claude_session_id")
         job.claude_session_id = data.get("claude_session_id")
         job.meta = data.get("meta") or {}
+        job.events = []
         job._save_lock = threading.Lock()
         return job
 
@@ -120,7 +131,8 @@ class Job:
         elif kind == "stderr":
             self.log(f"[stderr] {event.get('line', '')}")
         elif kind == "result":
-            self.log(f"■ 结果 is_error={event.get('is_error')} cost={event.get('cost_usd')}")
+            usage = f"credits={event.get('credits')}" if event.get("credits") is not None else f"cost={event.get('cost_usd')}"
+            self.log(f"■ 结果 is_error={event.get('is_error')} {usage}")
             self.log(event.get("text", ""))
 
 
@@ -132,9 +144,9 @@ class JobManager:
         config.DIR_JOB_LOGS.mkdir(parents=True, exist_ok=True)
         config.DIR_REPORTS.mkdir(parents=True, exist_ok=True)
         self._jobs: dict[str, Job] = {}
-        self._procs: dict[str, object] = {}   # job_id → Popen / ClaudeStream / 子进程 holder
+        self._procs: dict[str, object] = {}   # job_id → AgentStream / Popen / 子进程 holder
         self._locks = {
-            "claude": threading.Lock(),
+            "agent": threading.Lock(),
             "pytest": threading.Lock(),
             "mutation": threading.Lock(),
             "review-generate": threading.Lock(),
@@ -174,15 +186,22 @@ class JobManager:
         return "\n".join(text.splitlines()[-lines:])
 
     # -- 启动任务 --------------------------------------------------------------
-    def start_claude(self, prompt: str, title: str, kind: str = "claude") -> Job:
-        """启动一个 claude CLI 任务。kind 用于业务区分（claude / analysis / cases / scripts / skill）。"""
-        if not self._locks["claude"].acquire(blocking=False):
-            busy = self.running("claude")
-            raise RuntimeError(f"已有 claude 任务在运行：{busy[0].title if busy else '未知'}，请先等待或停止")
-        job = Job(kind=kind, title=title)
+    def start_agent(self, prompt: str, title: str, kind: str = "skill",
+                    provider: str = config.AI_PROVIDER, model: str | None = None) -> Job:
+        if provider not in {"claude", "qoder"}:
+            raise ValueError("provider 仅允许 claude 或 qoder")
+        if not self._locks["agent"].acquire(blocking=False):
+            busy = [job for job in self._jobs.values()
+                    if job.status == "running" and job.kind in {"claude", "analysis", "cases", "scripts", "skill"}]
+            raise RuntimeError(f"已有 AI 任务在运行：{busy[0].title if busy else '未知'}，请先等待或停止")
+        job = Job(kind=kind, title=title, provider=provider, model=config.normalize_model(model))
         self._register(job)
-        threading.Thread(target=self._run_claude, args=(job, prompt), daemon=True).start()
+        threading.Thread(target=self._run_agent, args=(job, prompt), daemon=True).start()
         return job
+
+    def start_claude(self, prompt: str, title: str, kind: str = "claude") -> Job:
+        """兼容旧调用方：显式启动 Claude 任务。"""
+        return self.start_agent(prompt, title, kind, provider="claude")
 
     def start_pytest(self, targets: list[str], marker: str = "", headed: bool = False,
                      channel: str = "msedge") -> Job:
@@ -244,42 +263,48 @@ class JobManager:
         self._jobs[job.id] = job
         job.save()
 
-    # -- claude 任务线程 ---------------------------------------------------------
-    def _run_claude(self, job: Job, prompt: str) -> None:
-        stream = claude_api.ClaudeStream(prompt)
+    # -- AI 任务线程 ------------------------------------------------------------
+    def _run_agent(self, job: Job, prompt: str) -> None:
+        if job.provider == "qoder":
+            stream = qoder_api.QoderStream(prompt, model=job.model)
+        else:
+            stream = claude_api.ClaudeStream(prompt)
         self._procs[job.id] = stream
+        saw_error = False
         try:
-            job.log(f"启动 claude 任务：{job.title}")
+            job.log(f"启动 {job.provider} 任务：{job.title}")
             for event in stream:
                 job.events.append(event)
                 job.log_event(event)
                 if event["kind"] == "result":
+                    saw_error = bool(event.get("is_error"))
                     job.result_text = event.get("text") or ""
-                    job.claude_session_id = event.get("session_id")
+                    job.agent_session_id = event.get("session_id")
+                    if job.provider == "claude":
+                        job.claude_session_id = job.agent_session_id
                     job.save()
-            # Popen 的退出码属性是 returncode（不是 exitcode）
-            job.exit_code = stream.proc.returncode if stream.proc else None
+            proc = getattr(stream, "proc", None)
+            job.exit_code = getattr(stream, "exit_code", None)
+            if job.exit_code is None and proc is not None:
+                job.exit_code = proc.returncode
             if job.status == "stopped":
-                pass  # 手动停止：保持 stopped，不覆盖为 error
-            elif job.result_text is None:
-                job.status = "error"
-            elif job.exit_code not in (0, None):
+                pass
+            elif saw_error or job.result_text is None or job.exit_code not in (0, None):
                 job.status = "error"
             else:
                 job.status = "done"
             job.log(f"任务结束 status={job.status} exit={job.exit_code}")
-        except Exception as exc:  # 防御：日志线程异常不应悬死任务状态
+        except Exception as exc:
             job.status = "error"
-            job.log(f"任务异常：{exc}")
+            job.log(f"任务异常：{qoder_api.sanitize_error(exc)}")
         finally:
-            # 子进程 stderr 排空线程收集的内容落日志（有内容才写）：零输出/异常卡死类问题的关键证据
             stderr_tail = stream.stderr_lines()
             if stderr_tail:
-                job.log("claude stderr（尾部）：\n" + "\n".join(stderr_tail[-10:]))
+                job.log(f"{job.provider} stderr（尾部）：\n" + "\n".join(stderr_tail[-10:]))
             job.finished_at = _now()
             job.save()
             self._procs.pop(job.id, None)
-            self._locks["claude"].release()
+            self._locks["agent"].release()
 
     # -- pytest 任务线程 ----------------------------------------------------------
     def _run_pytest(self, job: Job) -> None:
@@ -345,8 +370,8 @@ class JobManager:
         if job is None or job.status != "running":
             return False
         holder = self._procs.get(job_id)
-        if isinstance(holder, claude_api.ClaudeStream):
-            if holder.proc is None:
+        if isinstance(holder, (claude_api.ClaudeStream, qoder_api.QoderStream)):
+            if isinstance(holder, claude_api.ClaudeStream) and holder.proc is None:
                 return False
             holder.stop()
         elif isinstance(holder, dict) and "proc" in holder:

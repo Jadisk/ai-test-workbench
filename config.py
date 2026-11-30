@@ -94,6 +94,26 @@ def resolve_claude_exe() -> str:
 # claude headless 模式的权限策略（用户已确认：SKILL 任务全自动执行）
 CLAUDE_PERMISSION_MODE = os.environ.get("WORKBENCH_PERMISSION_MODE", "bypassPermissions")
 
+AI_PROVIDER = os.environ.get("WORKBENCH_AI_PROVIDER", "qoder").strip().lower()
+if AI_PROVIDER not in {"claude", "qoder"}:
+    raise RuntimeError("WORKBENCH_AI_PROVIDER 仅允许 claude 或 qoder")
+
+QODERCN_AUTH_MODE = os.environ.get("WORKBENCH_QODERCN_AUTH", "auto").strip().lower()
+if QODERCN_AUTH_MODE not in {"auto", "env", "cli"}:
+    raise RuntimeError("WORKBENCH_QODERCN_AUTH 仅允许 auto、env 或 cli")
+QODERCN_PAT_ENV = os.environ.get("WORKBENCH_QODERCN_PAT_ENV", "WORKBENCH_QODERCN_PAT").strip()
+QODERCN_MODEL = os.environ.get("WORKBENCH_QODERCN_MODEL", "").strip()
+QODERCN_CLI_PATH = os.environ.get("WORKBENCH_QODERCN_CLI", "").strip()
+QODERCN_PERMISSION_MODE = os.environ.get("WORKBENCH_QODERCN_PERMISSION_MODE", "bypassPermissions").strip()
+if QODERCN_PERMISSION_MODE not in {"default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"}:
+    raise RuntimeError("WORKBENCH_QODERCN_PERMISSION_MODE 不是受支持的权限模式")
+QODERCN_MODEL_DEFAULT = "__account_default__"
+
+
+def normalize_model(model: str | None) -> str | None:
+    value = (model or "").strip()
+    return None if value in {"", QODERCN_MODEL_DEFAULT} else value
+
 # Web 服务绑定：仅允许回环地址，非回环配置在启动前拒绝。
 HOST = os.environ.get("WORKBENCH_HOST", "127.0.0.1").strip()
 if not is_loopback_host(HOST):
@@ -152,14 +172,16 @@ SKILLS: dict[str, dict[str, str]] = {
 # ---------------------------------------------------------------------------
 # Prompt 模板
 # ---------------------------------------------------------------------------
-_TAIL = (
-    "\n\n当前以 bypassPermissions 全自动权限运行，工作目录即项目根，"
-    "可直接使用 Write/Edit/Bash 等工具落盘文件，无需请求授权。"
-    "\n完成后，在回复末尾单独一行用【产物】前缀列出本次新生成的文件路径。"
-)
+def _tail(provider: str = AI_PROVIDER) -> str:
+    permission = QODERCN_PERMISSION_MODE if provider == "qoder" else CLAUDE_PERMISSION_MODE
+    return (
+        f"\n\n当前以 {permission} 权限运行，工作目录即项目根，"
+        "工具调用遵循该权限模式，产物必须落在项目约定目录。"
+        "\n完成后，在回复末尾单独一行用【产物】前缀列出本次新生成的文件路径。"
+    )
 
 
-def build_skill_prompt(skill_key: str, task_desc: str) -> str:
+def build_skill_prompt(skill_key: str, task_desc: str, provider: str = AI_PROVIDER) -> str:
     """SKILL 快捷调用：脚本子技能先经 script-common 调度，再读取类型技能。"""
     info = SKILLS[skill_key]
     common = ""
@@ -171,31 +193,31 @@ def build_skill_prompt(skill_key: str, task_desc: str) -> str:
     return (
         common
         + f"请读取 {info['skill_md']} 并严格按其中规范执行本次任务。\n\n"
-        f"任务：{task_desc or info['desc']}" + _TAIL
+        f"任务：{task_desc or info['desc']}" + _tail(provider)
     )
 
 
-def build_analysis_prompt(screenshot: str, note: str = "") -> str:
+def build_analysis_prompt(screenshot: str, note: str = "", provider: str = AI_PROVIDER) -> str:
     """测试点分析：web-test-analysis SKILL，显式指定本次分析的截图（单张）。"""
     return (
         "请读取 .claude/skills/web-test-analysis/SKILL.md 并严格按其中规范执行测试点分析。\n\n"
         f"本次分析的截图（绝对路径）：{Path(screenshot).resolve()}\n\n"
         f"补充说明：{note.strip() or '无'}\n\n"
-        "输出必须落到 pipeline/02-test-points/ 目录，命名遵循 SKILL 规范（页面标识_日期_版本号）。" + _TAIL
+        "输出必须落到 pipeline/02-test-points/ 目录，命名遵循 SKILL 规范（页面标识_日期_版本号）。" + _tail(provider)
     )
 
 
-def build_cases_prompt(point_md: str, note: str = "") -> str:
+def build_cases_prompt(point_md: str, note: str = "", provider: str = AI_PROVIDER) -> str:
     """用例生成：test-case-generation SKILL。"""
     return (
         "请读取 .claude/skills/test-case-generation/SKILL.md 并严格按其中规范执行测试用例生成。\n\n"
         f"输入的测试点文档（绝对路径）：{Path(point_md).resolve()}\n\n"
         f"补充说明：{note.strip() or '无'}\n\n"
-        "输出必须落到 pipeline/03-test-cases/ 目录，命名遵循 SKILL 规范。" + _TAIL
+        "输出必须落到 pipeline/03-test-cases/ 目录，命名遵循 SKILL 规范。" + _tail(provider)
     )
 
 
-def build_script_prompt(xlsx: str, case_ids: str, limit: int = 0) -> str:
+def build_script_prompt(xlsx: str, case_ids: str, limit: int = 0, provider: str = AI_PROVIDER) -> str:
     """脚本生成：统一经 script-common 路由到 FUNC/UI/PERF 子技能。
 
     case_ids 为逗号分隔编号或 ALL（全量模式）；limit 为可选数量上限（0 = 不限）。
@@ -221,6 +243,6 @@ def build_script_prompt(xlsx: str, case_ids: str, limit: int = 0) -> str:
         ".agents/skills/script-common/references/script-generation-findings.md，"
         "按通用规则/B 站知识/上游预期/无需回流分类；AI 只提出维护候选，不自动修改 SKILL，"
         "噪音白名单和性能基线必须等待用户确认。\n"
-        "Excel 只回填自动化状态，不写执行状态或实际结果。" + _TAIL
+        "Excel 只回填自动化状态，不写执行状态或实际结果。" + _tail(provider)
     )
     return prompt

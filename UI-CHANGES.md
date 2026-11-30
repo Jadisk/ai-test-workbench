@@ -1,3 +1,25 @@
+# 工作台迭代报告（第十五轮 · Qoder CN SDK 接入 · 2026-11-30 · v2.1）
+
+> 本轮目标：让工作台通过 Qoder CN Agent SDK 使用账号 Credits，同时保留 Claude CLI；仅服务当前项目工作区，不读取 Desktop 私有会话数据库，不同步历史对话。
+
+## 本轮改了什么
+
+1. 新增 `qoder_api.py`：将异步 SDK 流式消息桥接为工作台统一事件，支持增量正文、工具调用、工具错误、最终结果、Credits、会话续接、取消与客户端断开。
+2. 顶部新增 AI 供应商、模型与 Credits 控件；普通聊天、`/` SKILL、测试点分析、用例生成和脚本生成统一使用所选供应商与模型。
+3. 默认模型使用 `__account_default__` → SDK `model=None`，跟随账号默认；点击刷新通过 SDK 动态读取可用模型与额度，不硬编码模型清单。
+4. 认证支持 `auto` / `env` / `cli`，只读取环境变量 PAT 或 CLI 登录态；错误与 stderr 脱敏，Qoder `cwd` 固定为当前项目根。
+5. 任务记录改为供应商中立，保存 `provider`、`model`、`agent_session_id` 与 Credits 日志；保留 `claude_session_id` 兼容旧记录。聊天会话按供应商隔离，切换时清空，旧流式回复即使晚到也不能把会话 ID 交给另一供应商。
+6. 依赖新增 `qodercn-agent-sdk==1.0.17`，PyInstaller 收集 SDK、`mcp` 与 bundled CLI；源码测试不发起真实计费对话。
+
+## 验证结论
+
+- 工作台非浏览器回归：63 passed、2 deselected；覆盖 fake SDK 流式消息、SDK 子类消息、Credits、取消、会话重置与供应商隔离、任务持久化、Host/Origin/授权及既有变异/评审能力。
+- `compileall` 与 `git diff --check` 通过。
+- 源码服务已完成只读 DOM 检查：头部供应商、模型、刷新按钮和九视图存在；内置 Browser 面板不可见时无法完成截图与点击验收，未宣称视觉交互已通过。
+- 最终 PyInstaller 构建通过；bundled `qoderclicn.exe --version` 返回 `1.1.79`。frozen 纯服务在 7861 端口启动，`/api/context` 返回 `qoder` / `auto` / `bypassPermissions` / `account_default`；首次 30 秒冷启动等待超时，延长至 75 秒重试通过，全程未发起模型对话。
+- 真实 Qoder 登录、模型目录、额度与计费对话仍未验收，继续作为独立受限项保留。
+
+---
 # 工作台迭代报告（第十二轮 · 变异与回流 · 2026-11-29 · v2.0）
 
 > 本轮目标：按《工作台更新实施计划》一次性受控例外完成第一至第六阶段，新增变异测试与回流评审，补齐本机安全、任务停止和既有待办；不升级 Gradio，不实现 Qoder 官方会话集成。

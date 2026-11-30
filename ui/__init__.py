@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import gradio as gr
 
-from .. import config
+from .. import config, qoder_api
 from ..jobs import get_job_manager
 from . import chat, views_gen, views_mutation, views_ops, views_review
 
@@ -26,7 +26,7 @@ _CSS = """
 .task-result { max-height: 340px; overflow-y: auto; }
 /* 聊天视图弹性填满：Gradio Group 真实 DOM 为 .gr-group > .styler > 组件，flex 须作用于 .styler；
    chatbot 的内联 height:340 恰作 flex-basis，flex-grow 占满剩余空间、flex-shrink 允许收缩 */
-:root { --chat-reserved: 160px; }  /* 头部+页脚+容器 padding 预留高度，playwright 实测校准 */
+:root { --chat-reserved: 220px; }  /* 头部+供应商控件+页脚+容器 padding 预留高度 */
 .chat-view { height: calc(100vh - var(--chat-reserved)); }
 .chat-view .styler { display: flex; flex-direction: column; height: 100%; }
 .chat-view .chat-fill { flex: 1 1 auto; min-height: 160px; }
@@ -90,8 +90,8 @@ _CSS = """
 # 侧边栏按钮定义：(按钮文字, 视图序号)
 _SIDEBAR = [
     ("聊天", 0), ("测试点分析", 1), ("用例生成", 2), ("脚本生成", 3),
-    ("脚本运行", 4), ("结果报告", 5), ("项目上下文", 6), ("变异测试", 7),
-    ("回流评审", 8),
+    ("脚本运行", 4), ("结果报告", 5), ("变异测试", 6), ("回流评审", 7),
+    ("项目上下文", 8),
 ]
 
 
@@ -110,13 +110,68 @@ def _quit_service() -> None:
 def build_ui() -> gr.Blocks:
     # 提前初始化 JobManager（建数据目录、恢复历史任务）
     get_job_manager()
+    initial_model = config.normalize_model(config.QODERCN_MODEL) or config.QODERCN_MODEL_DEFAULT
+    initial_model_choices = qoder_api.model_choices([], initial_model)
 
     with gr.Blocks(title="B站 AI 测试工程化工作台", theme=gr.themes.Soft(), css=_CSS) as demo:
+        provider_state = gr.State(config.AI_PROVIDER)
+        model_state = gr.State(initial_model)
+        session_state = gr.State(None)
         with gr.Column(elem_id="workbench-header"):
             gr.Markdown(
                 "# B站 AI 测试工程化工作台\n"
-                "截图 → 测试点 → 用例 → 脚本 → 运行报告（claude CLI + GLM，"
-                f"权限 {config.CLAUDE_PERMISSION_MODE}）"
+                "截图 → 测试点 → 用例 → 脚本 → 运行报告（Qoder CN SDK / Claude CLI）"
+            )
+            with gr.Row():
+                provider_dd = gr.Dropdown(
+                    label="AI 供应商",
+                    choices=[("Qoder CN（Credits）", "qoder"), ("Claude CLI", "claude")],
+                    value=config.AI_PROVIDER,
+                    interactive=True,
+                    scale=1,
+                )
+                model_dd = gr.Dropdown(
+                    label="模型",
+                    choices=initial_model_choices,
+                    value=initial_model,
+                    interactive=True,
+                    allow_custom_value=True,
+                    scale=2,
+                )
+                btn_refresh_models = gr.Button("刷新模型 / Credits", size="sm", scale=0)
+                credits_md = gr.Markdown("Credits：点击刷新当前账号模型与额度")
+
+            def on_provider_change(provider):
+                default = config.QODERCN_MODEL_DEFAULT
+                note = "Claude CLI 不使用 Qoder 模型与 Credits" if provider == "claude" else "Qoder 默认跟随账号模型；可点击刷新目录"
+                return provider, default, gr.update(choices=[("跟随账号默认", default)], value=default), note, None
+
+            def on_refresh_catalog(provider, current):
+                if provider != "qoder":
+                    return gr.update(), "Claude CLI 不使用 Qoder Credits"
+                try:
+                    catalog = qoder_api.fetch_catalog(model=current)
+                    if catalog.get("error"):
+                        return gr.update(), f"模型目录读取失败：{catalog['error']}"
+                    choices = qoder_api.model_choices(catalog.get("models") or [], current)
+                    return (
+                        gr.update(choices=choices, value=current or config.QODERCN_MODEL_DEFAULT),
+                        qoder_api.format_usage_md(catalog.get("usage")),
+                    )
+                except Exception as exc:
+                    return gr.update(), f"模型目录读取失败：{qoder_api.sanitize_error(exc)}"
+
+            provider_dd.change(
+                on_provider_change,
+                inputs=[provider_dd],
+                outputs=[provider_state, model_state, model_dd, credits_md, session_state],
+                show_progress="hidden",
+            )
+            btn_refresh_models.click(
+                on_refresh_catalog,
+                inputs=[provider_dd, model_dd],
+                outputs=[model_dd, credits_md],
+                show_progress="hidden",
             )
 
         active_job = gr.State(None)  # 当前聊天流中渲染的 SKILL 任务 id（仅聊天 /命令）
@@ -136,10 +191,12 @@ def build_ui() -> gr.Blocks:
 
             # ---------------- 主区：功能视图（聊天默认可见） ----------------
             with gr.Column(scale=7):
-                view_chat, chat_refs = chat.build_chat_panel(timer, active_job, active_view)
-                analysis = views_gen.build_analysis_view(timer)
-                cases = views_gen.build_cases_view(timer)
-                scripts = views_gen.build_scripts_view(timer)
+                view_chat, chat_refs = chat.build_chat_panel(
+                    timer, active_job, active_view, provider_state, model_state, session_state,
+                )
+                analysis = views_gen.build_analysis_view(timer, provider_state, model_state)
+                cases = views_gen.build_cases_view(timer, provider_state, model_state)
+                scripts = views_gen.build_scripts_view(timer, provider_state, model_state)
                 view_runner = views_ops.build_runner_view(timer)
                 view_reports = views_ops.build_reports_view(timer)
                 view_context = views_ops.build_context_view(timer)
@@ -147,7 +204,7 @@ def build_ui() -> gr.Blocks:
                 view_review = views_review.build_review_view(timer)
 
         view_groups = [view_chat, analysis["view"], cases["view"], scripts["view"],
-                       view_runner, view_reports, view_context, view_mutation, view_review]
+                       view_runner, view_reports, view_mutation, view_review, view_context]
 
         # ---------------- 侧边栏切换视图（含按钮高亮联动） ----------------
         def _make_switch(idx: int):

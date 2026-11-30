@@ -30,6 +30,8 @@ for package in [
     "fastapi",
     "openpyxl",
     "openai",
+    "qodercn_agent_sdk",
+    "mcp",
 ]:
     d, b, h = collect_all(package)
     datas += d
@@ -47,6 +49,7 @@ a = Analysis(
         "workbench.config",
         "workbench.jobs",
         "workbench.claude_api",
+        "workbench.qoder_api",
         "workbench.pytest_api",
         "workbench.api",
         "workbench.auth",

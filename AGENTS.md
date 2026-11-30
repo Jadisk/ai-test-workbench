@@ -68,7 +68,9 @@ workbench\dist\测试工作台\测试工作台.exe
 
 ## 运行模型与依赖
 
-- Claude 与 pytest 任务各自互斥，同时各允许 1 个；任务记录在 `workbench/data/jobs/`，日志在 `workbench/data/logs/`，junitxml 在 `workbench/data/reports/`。
-- 模型调用使用 headless `claude -p --output-format stream-json`，默认权限模式为 `bypassPermissions`，可用 `WORKBENCH_PERMISSION_MODE` 覆盖。
+- AI 供应商由 `WORKBENCH_AI_PROVIDER` 配置为 `qoder` 或 `claude`，普通聊天、SKILL 与生成任务共用互斥锁；任务记录在 `workbench/data/jobs/`，日志在 `workbench/data/logs/`，junitxml 在 `workbench/data/reports/`。
+- Qoder 使用 `qodercn-agent-sdk`，认证由 `WORKBENCH_QODERCN_AUTH`（`auto`/`env`/`cli`）决定；PAT 只从环境变量读取，CLI 模式复用 CLI 登录态。凭据不得写入文件、任务元数据、日志、URL 或界面。
+- Qoder 工作目录固定为当前项目根；`__account_default__` 映射为 SDK `model=None`，模型目录通过 SDK 动态读取。不得读取 Desktop 私有会话数据库或协议，也不同步历史 Desktop 对话。
+- Claude 继续使用 headless `claude -p --output-format stream-json`，默认权限模式为 `bypassPermissions`，可用 `WORKBENCH_PERMISSION_MODE` 覆盖；Qoder 权限模式由 `WORKBENCH_QODERCN_PERMISSION_MODE` 控制。
 - 工具错误产生 `tool_error` 事件进入任务日志，用于证实或排除权限拒绝。
-- exe 仍依赖本机 `.venv` 中的 pytest 与 claude CLI。
+- exe 仍依赖项目 `.venv` 中的 pytest、Claude CLI（使用 Claude 时）和 Qoder bundled CLI；frozen 验收必须确认 SDK 自带的 `qoderclicn.exe` 可执行，不能只用源码模式代替。
