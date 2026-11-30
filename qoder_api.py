@@ -30,10 +30,11 @@ def _sdk():
 
 _DISCONNECT_TIMEOUT_SECONDS = 2.0
 _STOP_JOIN_TIMEOUT_SECONDS = 3.0
-_CATALOG_TIMEOUT_SECONDS = 30.0
+_CATALOG_TIMEOUT_SECONDS = 45.0
 _CATALOG_CLEANUP_TIMEOUT_SECONDS = 2.0
 _CATALOG_STATUS_TIMEOUT_SECONDS = 5.0
 _CATALOG_MODELS_TIMEOUT_SECONDS = 12.0
+_CATALOG_CONNECT_TIMEOUT_SECONDS = 30.0
 _CATALOG_USAGE_TIMEOUT_SECONDS = 5.0
 _RUNTIME_VERSION_TIMEOUT_SECONDS = 2.0
 _PROCESS_REAP_TIMEOUT_SECONDS = 0.2
@@ -650,18 +651,58 @@ def _parse_catalog_output(output: str) -> tuple[list[dict], object]:
         return items, None
 
 
-def _load_catalog_models(command_runner=None) -> tuple[list[dict], object]:
+def _check_cli_login(command_runner=None) -> None:
     runner = command_runner or _run_cli_command
     cli = _resolve_cli_path()
     if _catalog_uses_cli_auth():
         status = _parse_json_output(runner([cli, "status", "-o", "json"], _CATALOG_STATUS_TIMEOUT_SECONDS).stdout)
         if not isinstance(status, dict) or not status.get("logged_in"):
             raise RuntimeError("Qoder CLI 未登录，请运行 qoderclicn login 后重试")
+
+
+def _load_catalog_models(command_runner=None) -> tuple[list[dict], object]:
+    runner = command_runner or _run_cli_command
+    cli = _resolve_cli_path()
+    _check_cli_login(runner)
     completed = runner(
         [cli, "--list-models", "--output-format", "json"],
         _CATALOG_MODELS_TIMEOUT_SECONDS,
     )
     return _parse_catalog_output(completed.stdout)
+
+
+async def _load_catalog_with_sdk(
+    *,
+    client_factory: Callable[[object], object] | None = None,
+    options_factory: Callable[..., object] | None = None,
+    command_runner=None,
+    connect_timeout: float = _CATALOG_CONNECT_TIMEOUT_SECONDS,
+    usage_timeout: float = _CATALOG_USAGE_TIMEOUT_SECONDS,
+) -> tuple[list[dict], object]:
+    if client_factory is None:
+        await asyncio.to_thread(_check_cli_login, command_runner)
+    options = (options_factory or build_options)(model=None, resume_session=None, stderr=None)
+    options.setting_sources = []
+    factory = client_factory or _build_client
+    client = factory(options)
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(client.connect(), timeout=connect_timeout)
+        connected = time.monotonic()
+        models = await client.get_available_models()
+        usage = None
+        try:
+            usage = await asyncio.wait_for(client.get_usage_info(), timeout=usage_timeout)
+        except Exception as exc:
+            _LOGGER.warning("读取 Qoder 额度失败：%s", sanitize_error(exc))
+        _LOGGER.info(
+            "Qoder 目录会话连接 %.2fs，查询 %.2fs",
+            connected - started,
+            time.monotonic() - connected,
+        )
+        return models, usage
+    finally:
+        await _disconnect_with_timeout(client)
 
 
 async def _load_usage_with_sdk():
@@ -681,8 +722,10 @@ def fetch_catalog(
     options_factory: Callable[..., object] | None = None,
     *,
     cleanup_timeout: float = _CATALOG_CLEANUP_TIMEOUT_SECONDS,
+    connect_timeout: float = _CATALOG_CONNECT_TIMEOUT_SECONDS,
     usage_timeout: float = _CATALOG_USAGE_TIMEOUT_SECONDS,
     command_runner=None,
+    catalog_loader=None,
     usage_loader=None,
 ) -> dict:
     """读取当前账号可用模型与额度摘要，不发起模型对话。"""
@@ -701,31 +744,26 @@ def fetch_catalog(
             if cancel_requested.is_set():
                 return
 
-            client = None
-            try:
-                if client_factory:
-                    options = (options_factory or build_options)(model=model, resume_session=None, stderr=None)
-                    client = client_factory(options)
-                    await client.connect()
-                    models = await client.get_available_models()
-                    usage = None
-                else:
-                    models, usage = await asyncio.to_thread(_load_catalog_models, command_runner)
+            if command_runner is not None and not (client_factory or catalog_loader):
+                models, usage = await asyncio.to_thread(_load_catalog_models, command_runner)
+            else:
+                loader = catalog_loader or _load_catalog_with_sdk
+                models, usage = await loader(
+                    client_factory=client_factory,
+                    options_factory=options_factory,
+                    command_runner=command_runner,
+                    connect_timeout=connect_timeout,
+                    usage_timeout=usage_timeout,
+                )
 
-                if usage is None:
-                    try:
-                        if client_factory:
-                            usage = await asyncio.wait_for(client.get_usage_info(), timeout=usage_timeout)
-                        else:
-                            loader = usage_loader or _load_usage_with_sdk
-                            usage = await asyncio.wait_for(loader(), timeout=usage_timeout)
-                    except Exception:
-                        usage = None
-                if not cancel_requested.is_set():
-                    result_queue.put({"models": models, "usage": usage})
-            finally:
-                if client is not None:
-                    await _disconnect_with_timeout(client)
+            if usage is None and command_runner is not None and not (client_factory or catalog_loader):
+                try:
+                    loader = usage_loader or _load_usage_with_sdk
+                    usage = await asyncio.wait_for(loader(), timeout=usage_timeout)
+                except Exception:
+                    usage = None
+            if not cancel_requested.is_set():
+                result_queue.put({"models": models, "usage": usage})
 
         try:
             asyncio.run(run())
@@ -774,14 +812,17 @@ def format_usage_md(usage: dict | None) -> str:
     if not usage:
         return "Credits：暂无额度数据"
     parts = []
-    session = usage.get("session") or {}
-    if isinstance(session.get("total_credits"), (int, float)):
-        parts.append(f"本轮会话累计 {session['total_credits']:.4f} Credits")
     quota = usage.get("userQuota") or {}
     if isinstance(quota.get("remaining"), (int, float)):
-        parts.append(f"账号剩余 {quota['remaining']:.4f} {quota.get('unit') or 'Credits'}")
+        note = f"主额度剩余 {quota['remaining']:.4f} {quota.get('unit') or 'Credits'}"
+        if isinstance(quota.get("percentage"), (int, float)):
+            note += f"（已用 {quota['percentage']:.1f}%）"
+        parts.append(note)
+    add_on = usage.get("addOnQuota") or {}
+    if isinstance(add_on.get("remaining"), (int, float)):
+        parts.append(f"赠送额度剩余 {add_on['remaining']:.4f} {add_on.get('unit') or 'Credits'}")
     if isinstance(usage.get("totalUsagePercentage"), (int, float)):
-        parts.append(f"账号额度已用 {usage['totalUsagePercentage']:.1f}%")
+        parts.append(f"总额度已用 {usage['totalUsagePercentage']:.1f}%")
     return "Credits：" + (" ｜ ".join(parts) if parts else "暂无额度数据")
 
 
@@ -790,3 +831,14 @@ def result_note(event: dict) -> str:
     if isinstance(credits, (int, float)):
         return f" ｜ 消耗 {credits:.4f} Credits"
     return ""
+
+
+def result_usage_extra(event: dict) -> str:
+    parts = []
+    credits = event.get("credits")
+    if isinstance(credits, (int, float)):
+        parts.append(f"credits={credits:.6f}")
+    model_usage = event.get("model_usage")
+    if model_usage:
+        parts.append("model_usage=" + json.dumps(model_usage, ensure_ascii=False, sort_keys=True, default=str))
+    return " | ".join(parts)

@@ -1,3 +1,29 @@
+# 工作台迭代报告（第二十轮 · Credits 与模型归因 · 2026-11-30 · v2.6）
+
+> 本轮目标：修复 Credits 刷新始终为空，确认“跟随账号默认”的真实传参，并补上每轮对话的模型计费归因日志；不发起真实计费对话，不读取 Desktop 私有会话数据。
+
+## 本轮改了什么
+
+1. 模型目录与 Credits 改为同一个 SDK 会话：CLI 登录预检后只连接一次，依次调用 `get_available_models()` 与 `get_usage_info()`，不再为额度额外冷启动第二个 Agent。
+2. 目录会话显式设置 `setting_sources=[]`，不加载 user/project/local 文件系统设置；不提交 prompt，`model=None`，因此刷新本身不产生模型对话。
+3. SDK 连接预算调整为 30 秒、目录总预算 45 秒，覆盖实测 8–19 秒冷启动；额度 RPC 仍单独限制 5 秒，失败时保留已取得的模型目录。
+4. Credits 展示区分主额度、赠送额度与总额度百分比，并显示主额度自身用量，避免把 `totalUsagePercentage` 误读为主额度百分比；不再把目录查询会话的 0 Credits 当作用户对话消耗。
+5. 普通聊天 assistant 轮次日志新增 `total_credits` 与 `model_usage`，后续可据日志确认某轮 1.8 Credits 实际归属模型；已经发生的历史对话无法仅凭旧日志补回模型归因。
+
+## 验证结论
+
+- “跟随账号默认”确认生效：`__account_default__` 经 `normalize_model()` 转为 `None`，SDK 启动参数不携带 `--model`，最终路由由账号默认策略决定。
+- SDK 连接慢的耗时在完整 Agent CLI 冷启动与 `initialize` 握手，而不在额度 RPC；分段实测总连接 8.235 秒时握手约 3.922 秒，另一轮总连接 18.72 秒，额度查询约 0.52 秒。
+- Qoder 适配层回归：27 passed；覆盖单 SDK 会话、无 prompt、`model=None`、`setting_sources=[]`、额度失败保留模型、Credits 展示及聊天计费日志。
+- 工作台非浏览器回归：89 passed、3 deselected；`compileall` 与相关文件 `git diff --check` 通过。
+- 真实登录态源码实测：`fetch_catalog()` 约 13.45 秒返回 14 个模型及账号额度，额度 RPC 成功，未提交对话 prompt。
+- PyInstaller 6.22.3 正式打包通过；旧正式包备份到 `debug/scratch/workbench/dist-backup-v2.5-20261130/`。
+- frozen 浏览器验收通过：点击刷新约 23.19 秒显示“主额度剩余 146.0000 credits（已用 52.0%）｜赠送额度剩余 500.0000 credits｜总额度已用 19.0%”，模型下拉共 15 项（跟随账号默认 + 14 个模型），包含 `Qwen4-Max`，`page_errors=[]`；证据为 `debug/screenshots/workbench/qoder-credits-frozen-v2.6.png`。
+- 验收后已停止临时纯服务，并按正常窗口模式重新启动正式 exe；7860 返回 200。
+- 本轮未发起真实计费对话；历史 1.8 Credits 的模型归因仍不可回溯，新增日志从后续对话开始生效。
+
+---
+
 # 工作台迭代报告（第十九轮 · 标准版读取 · 2026-11-30 · v2.5）
 
 > 本轮目标：生成类视图只读取流水线标准版，移除测试点、用例和脚本来源文件选择器；仅保留测试点分析的截图单选与预览，不做工作台 UI 视觉优化。

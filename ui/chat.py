@@ -86,6 +86,7 @@ def stream_chat(prompt: str, display_text: str, history: list, session_data: dic
     else:
         stream = claude_api.ClaudeStream(prompt, resume_session=session_id)
     reply = ""
+    usage_extra = ""
     history.append({"role": "assistant", "content": ""})
     tool_note = ""
     # 立即上屏：user 消息 + assistant 占位先出一帧，不等 CLI 冷启动/模型首包（约 10 秒）
@@ -112,6 +113,7 @@ def stream_chat(prompt: str, display_text: str, history: list, session_data: dic
                     reply = event["text"]
                     history[-1] = {"role": "assistant", "content": reply}
                 session_id = event.get("session_id") or session_id
+                usage_extra = qoder_api.result_usage_extra(event)
                 if provider == "qoder":
                     usage_note = qoder_api.result_note(event)
                 else:
@@ -125,7 +127,7 @@ def stream_chat(prompt: str, display_text: str, history: list, session_data: dic
     finally:
         stream.stop()  # 页面取消/异常时终止进程；正常结束时进程已退出，无副作用
 
-    chat_log.log_turn("assistant", reply, session_id)
+    chat_log.log_turn("assistant", reply, session_id, extra=usage_extra)
     yield history, gr.update(value=None), _session_payload(provider, session_id), _session_info_md(session_id)
 
 
