@@ -18,6 +18,28 @@
 
 ---
 
+# 工作台迭代报告（第十八轮 · Qoder 模型目录超时 · 2026-11-30 · v2.4）
+
+> 本轮目标：只修复 Qoder 模型目录刷新超时；不扩展聊天、生成或评审业务，不读取 Desktop 私有会话数据。
+
+## 本轮改了什么
+
+1. 模型目录刷新先通过 `qoderclicn status -o json` 做 5 秒登录预检；CLI 未登录时立即显示 `qoderclicn login` 指引，不再启动完整 SDK 会话并等待 45 秒。
+2. 模型列表改走官方轻量命令 `qoderclicn --list-models --output-format json`，不再携带当前选中模型，也不为读取目录启动完整 Agent。
+3. Credits 改为可选独立请求，5 秒内未返回即降级为 `—`，不阻塞已成功取得的模型目录；PAT 模式会把自定义 PAT 环境变量映射给独立 CLI 子进程。
+4. 补充分阶段命令耗时与退出码日志，错误输出继续脱敏；Connected 客户端断连超时不再重复关闭 transport。
+
+## 验证结论
+
+- Qoder 适配层回归：22 passed；覆盖未登录快速失败、轻量目录解析、Credits 超时降级、当前模型不进入目录命令、PAT 环境映射及既有取消清理。
+- 工作台相关非浏览器回归：83 passed、3 deselected；`compileall` 通过。
+- 源码环境实测：修复前 `fetch_catalog()` 在 45 秒后超时，分阶段实测完整 SDK 连接超过 75 秒仍未完成；修复后未登录刷新约 4.75 秒返回明确错误。
+- 真实浏览器点击“刷新”：约 5.16 秒显示未登录指引，`page_errors=[]`；证据为 `debug/screenshots/workbench/qoder-catalog-not-logged-in.png`。
+- PyInstaller 6.22.3 重新打包成功；frozen 纯服务在 7862 端口冷启动后点击“刷新”，约 5.50 秒显示同一未登录指引，`page_errors=[]`；证据为 `debug/screenshots/workbench/qoder-catalog-frozen-not-logged-in.png`。构建仍有已知 Gradio 隐藏导入与 `NO_PROXY` 方括号条目警告，运行时由 `env_compat.normalize_no_proxy()` 处理。
+- 当前 CLI `status` 返回 `logged_in: false`，真实登录后的模型目录、Credits 与计费对话仍未验收；需用户完成 `qoderclicn login` 后复测，不以 mock 结果替代。
+
+---
+
 # 工作台迭代报告（第十七轮 · 停止竞态与固定布局 · 2026-11-30 · v2.3）
 
 > 本轮目标：修复 Qoder/Claude/pytest 停止竞态与 Windows 子进程弹窗，收敛聊天和运行控件，并让九视图在固定工作台壳内独立滚动；不读取 Desktop 私有会话，不新增窗口或独立历史侧栏。

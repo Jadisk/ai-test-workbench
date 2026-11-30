@@ -199,7 +199,7 @@ def build_ui() -> gr.Blocks:
                 if provider != "qoder":
                     return gr.update(), ""
                 try:
-                    catalog = qoder_api.fetch_catalog(model=current)
+                    catalog = qoder_api.fetch_catalog()
                     if catalog.get("error"):
                         return gr.update(), f"刷新失败：{catalog['error']}"
                     choices = qoder_api.model_choices(catalog.get("models") or [], current)

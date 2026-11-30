@@ -24,7 +24,7 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 - Windows 下 Qoder SDK 版本探测与 CLI 主进程通过注入的 `SubprocessCLITransport` 子类使用 `CREATE_NO_WINDOW`；该子类依赖 SDK 内部 transport，升级 SDK 时须复核。版本探测终止与回收有界；停止与模型目录超时均有界取消，断开与 fallback 清理共用 deadline，已连接客户端不重复关闭 transport，早期连接失败仍清理认证临时文件。Claude/Qoder 子进程仍存活或清理超时时记录 `cleanup_unknown`，保持 `running`、保留执行器句柄与 agent 互斥锁，允许 Stop 重试；只有确认执行器已退出才复位并释放，且锁由工作线程或 Stop 单所有者释放，避免双重释放。
 - Qoder 认证按 `auto` / `env` / `cli` 配置解析，只使用环境变量 PAT 或 CLI 登录态；令牌不进入任务元数据、日志、URL 或 UI。错误与 stderr 在输出前脱敏。
 - `QoderStream` 每个轮次在守护线程内运行 `asyncio`，通过队列输出统一事件；`ResultMessage.total_credits` 用于 Credits 展示。停止会取消 SDK 任务并断开客户端；已请求停止但尚未连接的轮次不得再发起模型调用。
-- 模型目录与额度通过 `fetch_catalog()` 读取；该操作连接 SDK 但不提交对话 prompt。frozen 包必须同时收集 `qodercn_agent_sdk`、其依赖 `mcp` 和 bundled `qoderclicn.exe`，源码模式通过不能替代 frozen 运行验证。
+- 模型目录与额度通过 `fetch_catalog()` 读取；该操作不提交对话 prompt。CLI 认证模式先用 `status -o json` 做有界登录预检，再通过 `--list-models --output-format json` 轻量读取目录；Credits 是独立短超时请求，失败不阻塞模型目录。frozen 包必须同时收集 `qodercn_agent_sdk`、其依赖 `mcp` 和 bundled `qoderclicn.exe`，源码模式通过不能替代 frozen 运行验证。
 
 ## SKILL 路由与产物口径
 

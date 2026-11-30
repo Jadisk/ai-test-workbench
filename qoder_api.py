@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -27,9 +30,14 @@ def _sdk():
 
 _DISCONNECT_TIMEOUT_SECONDS = 2.0
 _STOP_JOIN_TIMEOUT_SECONDS = 3.0
+_CATALOG_TIMEOUT_SECONDS = 30.0
 _CATALOG_CLEANUP_TIMEOUT_SECONDS = 2.0
+_CATALOG_STATUS_TIMEOUT_SECONDS = 5.0
+_CATALOG_MODELS_TIMEOUT_SECONDS = 12.0
+_CATALOG_USAGE_TIMEOUT_SECONDS = 5.0
 _RUNTIME_VERSION_TIMEOUT_SECONDS = 2.0
 _PROCESS_REAP_TIMEOUT_SECONDS = 0.2
+_LOGGER = logging.getLogger(__name__)
 
 
 def _creationflags() -> int:
@@ -196,12 +204,10 @@ async def _disconnect_with_timeout(client, timeout: float = _DISCONNECT_TIMEOUT_
     # A connected client closes its transport through Query.  Only failed
     # connects need the injected transport closed explicitly.
     close_transport = transport is not None and getattr(client, "_query", None) is None
-    disconnected = False
     try:
         await asyncio.wait_for(client.disconnect(), timeout=timeout)
-        disconnected = True
     finally:
-        if transport is not None and (close_transport or not disconnected):
+        if transport is not None and close_transport:
             remaining = deadline - loop.time()
             if remaining > 0:
                 await asyncio.wait_for(transport.close(), timeout=remaining)
@@ -505,20 +511,161 @@ class QoderStream:
         return list(self._stderr_lines)
 
 
+def _resolve_cli_path() -> str:
+    configured = config.QODERCN_CLI_PATH or os.environ.get("QODERCLI_PATH")
+    if configured:
+        return str(configured)
+
+    sdk = _sdk()
+    from qodercn_agent_sdk._internal.transport.subprocess_cli import CLI_COMMANDS
+
+    bundled_dir = Path(sdk.__file__).parent / "_bundled"
+    for command in CLI_COMMANDS:
+        name = f"{command}.exe" if os.name == "nt" else command
+        candidate = bundled_dir / name
+        if candidate.is_file():
+            return str(candidate)
+    for command in CLI_COMMANDS:
+        candidate = shutil.which(command)
+        if candidate:
+            return candidate
+    raise RuntimeError("未找到 Qoder CLI，请安装 qodercn-agent-sdk 或配置 WORKBENCH_QODERCN_CLI")
+
+
+def _standalone_cli_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    for key in list(environment):
+        if key.startswith("QODER_AGENT_SDK_") or key in {
+            "QODER_ENTRYPOINT",
+            "QODER_SDK_AUTH_PAYLOAD_FILE",
+            "QODER_SDK_VERSION",
+        }:
+            environment.pop(key, None)
+    if config.QODERCN_AUTH_MODE != "cli":
+        token = os.environ.get(config.QODERCN_PAT_ENV)
+        if token:
+            environment[_sdk().DEFAULT_ACCESS_TOKEN_ENV_VAR] = token
+    return environment
+
+
+def _run_cli_command(arguments: list[str], timeout: float) -> subprocess.CompletedProcess:
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            arguments,
+            cwd=str(config.PROJECT_ROOT),
+            env=_standalone_cli_environment(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_creationflags(),
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"Qoder CLI {arguments[0]} 执行超时（{timeout:g} 秒）") from exc
+    _LOGGER.info(
+        "Qoder CLI %s completed in %.2fs with exit code %s",
+        arguments[0], time.monotonic() - started, completed.returncode,
+    )
+    if completed.returncode != 0:
+        detail = sanitize_error((completed.stderr or completed.stdout or "").strip(), 300)
+        if "not logged in" in detail.lower():
+            detail = "Qoder CLI 未登录，请运行 qoderclicn login 后重试"
+        raise RuntimeError(detail or f"Qoder CLI {arguments[0]} 退出码 {completed.returncode}")
+    return completed
+
+
+def _parse_json_output(output: str) -> object:
+    text = output.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            try:
+                return json.loads(line.strip())
+            except json.JSONDecodeError:
+                continue
+    raise RuntimeError("Qoder CLI 返回了无法解析的 JSON 数据")
+
+
+def _catalog_uses_cli_auth() -> bool:
+    if config.QODERCN_AUTH_MODE == "cli":
+        return True
+    if config.QODERCN_AUTH_MODE == "env":
+        return False
+    return not (
+        os.environ.get(config.QODERCN_PAT_ENV)
+        or os.environ.get(_sdk().DEFAULT_ACCESS_TOKEN_ENV_VAR)
+    )
+
+
+def _parse_catalog_models(payload: object) -> tuple[list[dict], object]:
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    items = payload
+    if isinstance(payload, dict):
+        items = payload.get("models", payload.get("data", payload.get("items")))
+    if not isinstance(items, list):
+        raise RuntimeError("Qoder CLI 模型目录格式不正确")
+
+    models = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        value = item.get("value") or item.get("id") or item.get("modelId") or item.get("model")
+        if not value:
+            continue
+        models.append({
+            "value": str(value),
+            "displayName": str(
+                item.get("displayName")
+                or item.get("display_name")
+                or item.get("modelName")
+                or item.get("name")
+                or value
+            ),
+            "isEnabled": bool(item.get("isEnabled", item.get("enabled", True))),
+        })
+    return models, usage
+
+
+def _load_catalog_models(command_runner=None) -> tuple[list[dict], object]:
+    runner = command_runner or _run_cli_command
+    cli = _resolve_cli_path()
+    if _catalog_uses_cli_auth():
+        status = _parse_json_output(runner([cli, "status", "-o", "json"], _CATALOG_STATUS_TIMEOUT_SECONDS).stdout)
+        if not isinstance(status, dict) or not status.get("logged_in"):
+            raise RuntimeError("Qoder CLI 未登录，请运行 qoderclicn login 后重试")
+    completed = runner(
+        [cli, "--list-models", "--output-format", "json"],
+        _CATALOG_MODELS_TIMEOUT_SECONDS,
+    )
+    return _parse_catalog_models(_parse_json_output(completed.stdout))
+
+
+async def _load_usage_with_sdk():
+    options = build_options(model=None, resume_session=None, stderr=None)
+    client = _build_client(options)
+    try:
+        await client.connect()
+        return await client.get_usage_info()
+    finally:
+        await _disconnect_with_timeout(client)
+
+
 def fetch_catalog(
     model: str | None = None,
-    timeout: float = 45.0,
+    timeout: float = _CATALOG_TIMEOUT_SECONDS,
     client_factory: Callable[[object], object] | None = None,
     options_factory: Callable[..., object] | None = None,
     *,
     cleanup_timeout: float = _CATALOG_CLEANUP_TIMEOUT_SECONDS,
+    usage_timeout: float = _CATALOG_USAGE_TIMEOUT_SECONDS,
+    command_runner=None,
+    usage_loader=None,
 ) -> dict:
-    """读取当前账号可用模型与额度摘要，不发起模型对话。
-
-    ``timeout`` bounds the SDK operation.  On expiry the worker task is
-    cancelled and given a separate bounded grace period to disconnect before
-    the caller receives TimeoutError.
-    """
+    """读取当前账号可用模型与额度摘要，不发起模型对话。"""
     result_queue: queue.Queue[dict] = queue.Queue()
     cancel_requested = threading.Event()
     state_lock = threading.Lock()
@@ -534,25 +681,31 @@ def fetch_catalog(
             if cancel_requested.is_set():
                 return
 
-            options = (options_factory or build_options)(model=model, resume_session=None, stderr=None)
-            if cancel_requested.is_set():
-                return
-            client = client_factory(options) if client_factory else _build_client(options)
-            result = None
+            client = None
             try:
-                if cancel_requested.is_set():
-                    return
-                await client.connect()
-                models = await client.get_available_models()
-                try:
-                    usage = await client.get_usage_info()
-                except Exception:
+                if client_factory:
+                    options = (options_factory or build_options)(model=model, resume_session=None, stderr=None)
+                    client = client_factory(options)
+                    await client.connect()
+                    models = await client.get_available_models()
                     usage = None
-                result = {"models": models, "usage": usage}
+                else:
+                    models, usage = await asyncio.to_thread(_load_catalog_models, command_runner)
+
+                if usage is None:
+                    try:
+                        if client_factory:
+                            usage = await asyncio.wait_for(client.get_usage_info(), timeout=usage_timeout)
+                        else:
+                            loader = usage_loader or _load_usage_with_sdk
+                            usage = await asyncio.wait_for(loader(), timeout=usage_timeout)
+                    except Exception:
+                        usage = None
+                if not cancel_requested.is_set():
+                    result_queue.put({"models": models, "usage": usage})
             finally:
-                await _disconnect_with_timeout(client)
-            if result is not None and not cancel_requested.is_set():
-                result_queue.put(result)
+                if client is not None:
+                    await _disconnect_with_timeout(client)
 
         try:
             asyncio.run(run())
@@ -575,7 +728,7 @@ def fetch_catalog(
             try:
                 loop.call_soon_threadsafe(task.cancel)
             except RuntimeError:
-                pass  # The worker exited between the snapshot and cancellation.
+                pass
         thread.join(timeout=max(0.0, cleanup_timeout))
         if thread.is_alive():
             raise TimeoutError("读取 Qoder 模型目录超时，且客户端取消清理未确认，请重启工作台") from exc
