@@ -1,10 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Gradio UI 组装：单主面板（聊天中心）+ 侧边栏功能按钮视图切换。
-
-生成类视图（测试点分析/用例生成/脚本生成）的任务在本页签内嵌任务区展示，
-启动按钮由各视图自行绑定，不再切回聊天；唯一跨视图联动是「完善 SKILL」
-（切到聊天视图并把讨论 prompt 预填进消息栏，以 .success 链解耦）。
-"""
+"""Gradio UI 组装：固定侧边栏与右侧弹性视图切换。"""
 from __future__ import annotations
 
 import gradio as gr
@@ -14,22 +9,34 @@ from ..jobs import get_job_manager
 from . import chat, views_gen, views_mutation, views_ops, views_review
 
 _CSS = """
-#workbench-header { text-align: center; padding: 4px 0 0; }
-#workbench-header h1 { margin-bottom: 2px; font-size: 22px; }
+body { overflow: hidden; }
+.gradio-container { max-width: none !important; height: 100vh; padding: 10px 16px !important; overflow: hidden; }
+.gradio-container footer { display: none !important; }
+#workbench-header { height: 92px; padding: 0; overflow: hidden; }
+#workbench-header h1 { margin: 0 0 2px; font-size: 21px; }
+.model-controls { max-width: 760px; margin: 4px auto 0; flex-wrap: nowrap !important; }
+.model-controls .gr-dropdown, .model-controls .gr-button { margin: 0 !important; }
+.model-controls .gr-markdown { min-width: 120px; align-self: center; margin: 0 !important; }
+.model-controls .gr-markdown p { margin: 0; white-space: nowrap; }
+.sidebar { height: 100%; overflow: hidden; }
 .sidebar .btn { justify-content: flex-start; }
 .sidebar .quit-btn { margin-top: 24px; }
-/* 页面整体滚动：视图容器不再限高（overflow 会裁剪 Dropdown 弹层，导致"下拉没反应"），
-   只有明确的长列表区域保留局部滚动；聊天视图例外——弹性填满窗口（页内无 Dropdown 弹层） */
+.app-shell { height: calc(100vh - 144px); min-height: 0; flex-wrap: nowrap !important; }
+.workspace { height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
+.view-panel, .view-panel > .styler { height: 100%; min-height: 0; }
+.view-panel > .styler { display: flex; flex-direction: column; overflow: hidden; }
+.view-panel > .styler > .gr-markdown { flex-shrink: 0; }
+.view-panel > .styler > .row { flex: 1 1 auto; min-height: 0; flex-wrap: nowrap !important; }
+.view-panel .row > .column { height: 100%; min-width: 0 !important; min-height: 0; }
+.view-panel .scroll-area { overflow-y: auto; min-height: 0; }
+.view-panel .scroll-area .wrap { min-height: 0; }
 .shot-scroll .wrap { max-height: 240px; overflow-y: auto; }
 .cases-grid .wrap { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 260px; overflow-y: auto; align-content: start; gap: 6px 14px; }
-.advice-table { max-height: 180px; overflow-y: auto; }
 .task-result { max-height: 340px; overflow-y: auto; }
-/* 聊天视图弹性填满：Gradio Group 真实 DOM 为 .gr-group > .styler > 组件，flex 须作用于 .styler；
-   chatbot 的内联 height:340 恰作 flex-basis，flex-grow 占满剩余空间、flex-shrink 允许收缩 */
-:root { --chat-reserved: 220px; }  /* 头部+供应商控件+页脚+容器 padding 预留高度 */
-.chat-view { height: calc(100vh - var(--chat-reserved)); }
+/* 聊天视图弹性填满：chatbot 内联 height 作为 flex-basis，输入区不收缩。 */
+.chat-view { height: 100%; }
 .chat-view .styler { display: flex; flex-direction: column; height: 100%; }
-.chat-view .chat-fill { flex: 1 1 auto; min-height: 160px; }
+.chat-view .chat-fill { flex: 1 1 auto; min-height: 120px; }
 /* 聊天输入框：前端 autoresize 按内容把 textarea 内联 height 撑到 max_lines(12) 封顶（~255px），
    弹性布局余量不足时会把组件底部发送/贴文件按钮顶出视口（小窗口/DPI 缩放下更易触发）。
    max-height 与内联 height 独立生效（实际渲染高 = min，无需 !important），超限后 textarea
@@ -41,15 +48,19 @@ _CSS = """
    空间不足时让位应全部由 chat-fill 吸收（其 min-height 兜底） */
 .chat-view .form { flex-shrink: 0; }
 /* 脚本运行页测试文件列表：一行一个、长名换行、不出横向滚动（minmax(0,1fr)+min-width:0 防长名撑开） */
-.cases-list .wrap { display: grid; grid-template-columns: minmax(0, 1fr); max-height: 400px; overflow-y: auto; overflow-x: hidden; align-content: start; gap: 6px 0; }
+.runner-view .row > .column { display: flex; flex-direction: column; flex-wrap: nowrap; }
+.runner-view .cases-list { flex: 1 1 auto; min-height: 100px; display: flex; flex-direction: column; }
+.runner-view .cases-list .wrap { display: grid; grid-template-columns: minmax(0, 1fr); height: 100%; overflow-y: auto; overflow-x: hidden; align-content: start; gap: 6px 0; }
 .cases-list .wrap label, .cases-list .wrap label .wrap-inner, .cases-list .wrap label .label-text { min-width: 0; }
+.cases-list .wrap label { width: 100%; }
+.cases-list .wrap label > span { flex: 1 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .cases-list .wrap label .label-text { white-space: normal; overflow-wrap: anywhere; }
 /* 文档内容预览限高：内容长时框内滚动、不撑长页面（预览组件内无弹层，overflow 安全） */
 .preview-scroll { max-height: 400px; overflow-y: auto; }
 /* 用例生成页弹性布局（v1.8）：视图填满视口剩余高、右列预览占剩余空间，消除
    「预览外框 + cm-scroller 双层滚动 + 页面溢出 72px」三处滚动（下拉弹层在左列，右列限高安全）。
    --chat-reserved 与聊天页共用（头部+页脚+容器 padding，结构一致） */
-.cases-view { height: calc(100vh - var(--chat-reserved)); }
+.cases-view { height: 100%; }
 .cases-view .styler { display: flex; flex-direction: column; height: 100%; }
 .cases-view .styler > .block { flex-shrink: 0; }  /* 视图标题：否则被 flex 压缩成数 px、文字溢出与按钮重叠 */
 .cases-view .styler > .row { flex: 1 1 auto; min-height: 0; }
@@ -82,6 +93,42 @@ _CSS = """
    min-width 56px 防窄列（如「优先级」仅 P1/P2）表头中文竖排（坑 11）；overflow-x 留作全列兜底 */
 .excel-preview { height: 560px; overflow-x: auto; }
 .excel-preview th, .excel-preview td { min-width: 56px; }
+.analysis-view .row > .column { display: flex; flex-direction: column; flex-wrap: nowrap; }
+.analysis-view .row > .column > * { flex-shrink: 0; }
+.analysis-view .preview-scroll { flex: 1 1 0; height: 0; max-height: none; min-height: 120px; margin-left: 0; margin-right: 0; }
+.analysis-view .preview-scroll .codemirror-wrapper,
+.analysis-view .preview-scroll .cm-editor,
+.analysis-view .preview-scroll .cm-scroller { height: auto !important; max-height: none !important; }
+.runner-view .log-scroll { flex: 1 1 auto; min-height: 120px; height: auto; }
+.runner-view .log-scroll .codemirror-wrapper,
+.runner-view .log-scroll .cm-editor,
+.runner-view .log-scroll .cm-scroller { height: auto !important; max-height: none !important; }
+.runner-view .result-scroll { flex: 0 0 auto; max-height: 180px; overflow-y: auto; }
+.review-view .review-module { display: flex; flex-direction: column; flex-wrap: nowrap; min-width: 0; min-height: 0; height: 100%; overflow-y: auto; border: 1px solid var(--border-color-primary); border-radius: 8px; padding: 8px; }
+.review-view .review-module > * { flex-shrink: 0; width: 100%; min-width: 0; box-sizing: border-box; }
+.review-view .review-inputs { min-width: 0; }
+.review-view .review-inputs .wrap { width: 100%; min-width: 0; overflow-x: hidden; }
+.review-view .review-inputs label { width: 100%; min-width: 0; }
+.review-view .review-inputs label > span { white-space: normal; overflow-wrap: anywhere; }
+.review-view .review-scroll { flex: 1 1 auto; min-width: 0; min-height: 90px; max-height: 250px; overflow-y: auto; }
+.review-view .review-scroll .wrap { min-height: 0; }
+.review-view .review-scroll pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-view .review-log { flex: 1 1 auto; min-height: 100px; height: auto; }
+.review-view .review-log .codemirror-wrapper,
+.review-view .review-log .cm-editor,
+.review-view .review-log .cm-scroller { height: auto !important; max-height: none !important; }
+@media (max-width: 760px) {
+  .review-view > .styler > .row { flex-direction: column; }
+  .review-view > .styler > .row > .column { flex: 1 1 0 !important; height: auto; }
+}
+.scripts-view .excel-preview { height: auto; max-height: none; flex: 1 1 auto; min-height: 220px; margin-left: 0; margin-right: 0; }
+.scripts-view .cases-grid .wrap { max-height: 180px; }
+.mutation-view .row > .column { display: flex; flex-direction: column; flex-wrap: nowrap; }
+.mutation-view .review-log { flex: 1 1 auto; min-height: 100px; height: auto; }
+.mutation-view .review-log .codemirror-wrapper,
+.mutation-view .review-log .cm-editor,
+.mutation-view .review-log .cm-scroller { height: auto !important; max-height: none !important; }
+.reports-view > .styler, .context-view > .styler { overflow-y: auto; }
 /* 联想候选：CLI 风格（等宽、左对齐、hover 高亮成整行蓝底） */
 .suggest-panel button { font-family: Consolas, "Courier New", monospace; text-align: left; justify-content: flex-start; }
 .suggest-panel button:hover { background: #e3e7fd; }
@@ -118,48 +165,50 @@ def build_ui() -> gr.Blocks:
         model_state = gr.State(initial_model)
         session_state = gr.State(None)
         with gr.Column(elem_id="workbench-header"):
-            gr.Markdown(
-                "# B站 AI 测试工程化工作台\n"
-                "截图 → 测试点 → 用例 → 脚本 → 运行报告（Qoder CN SDK / Claude CLI）"
-            )
-            with gr.Row():
+            gr.Markdown("# B站 AI 测试工程化工作台")
+            with gr.Row(elem_classes="model-controls"):
                 provider_dd = gr.Dropdown(
-                    label="AI 供应商",
-                    choices=[("Qoder CN（Credits）", "qoder"), ("Claude CLI", "claude")],
+                    choices=[("Qoder CN", "qoder"), ("Claude CLI", "claude")],
                     value=config.AI_PROVIDER,
                     interactive=True,
+                    container=False,
                     scale=1,
                 )
                 model_dd = gr.Dropdown(
-                    label="模型",
                     choices=initial_model_choices,
                     value=initial_model,
-                    interactive=True,
+                    interactive=config.AI_PROVIDER == "qoder",
                     allow_custom_value=True,
+                    container=False,
                     scale=2,
                 )
-                btn_refresh_models = gr.Button("刷新模型 / Credits", size="sm", scale=0)
-                credits_md = gr.Markdown("Credits：点击刷新当前账号模型与额度")
+                btn_refresh_models = gr.Button("刷新", size="sm", scale=0, min_width=70)
+                credits_md = gr.Markdown("Credits：—")
 
             def on_provider_change(provider):
                 default = config.QODERCN_MODEL_DEFAULT
-                note = "Claude CLI 不使用 Qoder 模型与 Credits" if provider == "claude" else "Qoder 默认跟随账号模型；可点击刷新目录"
-                return provider, default, gr.update(choices=[("跟随账号默认", default)], value=default), note, None
+                note = "" if provider == "claude" else "Credits：—"
+                return (
+                    provider, default,
+                    gr.update(choices=[("跟随账号默认", default)], value=default,
+                              interactive=provider == "qoder"),
+                    note, None,
+                )
 
             def on_refresh_catalog(provider, current):
                 if provider != "qoder":
-                    return gr.update(), "Claude CLI 不使用 Qoder Credits"
+                    return gr.update(), ""
                 try:
                     catalog = qoder_api.fetch_catalog(model=current)
                     if catalog.get("error"):
-                        return gr.update(), f"模型目录读取失败：{catalog['error']}"
+                        return gr.update(), f"刷新失败：{catalog['error']}"
                     choices = qoder_api.model_choices(catalog.get("models") or [], current)
                     return (
                         gr.update(choices=choices, value=current or config.QODERCN_MODEL_DEFAULT),
                         qoder_api.format_usage_md(catalog.get("usage")),
                     )
                 except Exception as exc:
-                    return gr.update(), f"模型目录读取失败：{qoder_api.sanitize_error(exc)}"
+                    return gr.update(), f"刷新失败：{qoder_api.sanitize_error(exc)}"
 
             provider_dd.change(
                 on_provider_change,
@@ -178,7 +227,7 @@ def build_ui() -> gr.Blocks:
         active_view = gr.State("聊天")
         timer = gr.Timer(config.POLL_INTERVAL_SEC)
 
-        with gr.Row(equal_height=False):
+        with gr.Row(equal_height=False, elem_classes="app-shell"):
             # ---------------- 侧边栏：功能按钮 ----------------
             with gr.Column(scale=0, min_width=180, elem_classes="sidebar"):
                 sidebar_buttons = [gr.Button(text, variant="primary" if i == 0 else "secondary")
@@ -190,8 +239,8 @@ def build_ui() -> gr.Blocks:
                                show_progress="hidden")
 
             # ---------------- 主区：功能视图（聊天默认可见） ----------------
-            with gr.Column(scale=7):
-                view_chat, chat_refs = chat.build_chat_panel(
+            with gr.Column(scale=7, elem_classes="workspace"):
+                view_chat, _chat_refs = chat.build_chat_panel(
                     timer, active_job, active_view, provider_state, model_state, session_state,
                 )
                 analysis = views_gen.build_analysis_view(timer, provider_state, model_state)
@@ -221,19 +270,5 @@ def build_ui() -> gr.Blocks:
                          show_progress="hidden").success(
                 lambda name=_text: name, inputs=[], outputs=[active_view], show_progress="hidden",
             )
-
-        # ---------------- 完善 SKILL：切到聊天后把讨论 prompt 预填进消息栏 ----------------
-        adv = analysis["advice"]
-        adv["btn"].click(
-            _make_switch(0), inputs=[],
-            outputs=[*view_groups, *sidebar_buttons], show_progress="hidden",
-        ).success(
-            lambda: "聊天", inputs=[], outputs=[active_view], show_progress="hidden",
-        ).success(
-            adv["fn"],
-            inputs=[*adv["inputs"], chat_refs["msg"]],
-            outputs=[chat_refs["msg"], chat_refs["status"]],
-            show_progress="hidden",
-        )
 
     return demo

@@ -1,3 +1,28 @@
+# 工作台迭代报告（第十七轮 · 停止竞态与固定布局 · 2026-11-30 · v2.3）
+
+> 本轮目标：修复 Qoder/Claude/pytest 停止竞态与 Windows 子进程弹窗，收敛聊天和运行控件，并让九视图在固定工作台壳内独立滚动；不读取 Desktop 私有会话，不新增窗口或独立历史侧栏。
+
+## 本轮改了什么
+
+1. Qoder 注入 Windows 无窗口 transport，版本探测与 CLI 主进程统一使用 `CREATE_NO_WINDOW`；版本探测终止与回收有界，连接、停止和模型目录超时共用清理 deadline，已连接客户端不重复关闭 transport，早期连接失败仍清理认证临时文件。
+2. `JobManager` 区分 `running`、`cancel_requested` 与 `stopped`：agent/pytest 在执行器启动前收到停止时直接落 `stopped`，不发起模型调用或 pytest；真实子进程出现后立即协作终止，无句柄时等待 worker 确认；Claude/Qoder 子进程仍存活或断开清理超时置 `cleanup_unknown`，保持 `running`、保留句柄与互斥锁并允许 Stop 重试，确认退出后由单一所有者释放锁，不伪报停止成功。
+3. Claude 流对象创建后、`Popen` 前增加停止检查，关闭该窗口内的取消竞态；Stop 文案统一显示“已登记停止请求，正在等待执行器响应”或真实终态。
+4. 顶部供应商/模型改为紧凑下拉，刷新错误内联展示；移除“完善 SKILL”，隐藏“生成上下文到 Qoder”整行，文档预览独立保留，不再有额外弹窗或跨视图事件链。
+5. 工作台改为固定视口外壳，九视图懒挂载并各自承担滚动；分析、运行文件列表、日志、报告、变异证据与回流评审预览均限制在面板内部，长文件名换行，窄屏评审双列改为上下布局。
+6. 运行页顺序调整为全量运行、优先级、有头模式、文件列表、运行/停止；移除浏览器选择器，pytest 固定使用 Edge；全量运行会禁用文件选择，Stop 可用性随真实任务状态轮询。
+
+## 验证结论
+
+- 工作台最终非浏览器回归：35 passed、3 deselected；覆盖停止启动前竞态、Claude 不启动 `Popen`、清理未知不伪报停止与重试收敛、agent 锁单所有者释放、Qoder 无窗口 transport、早期连接清理、版本探测有界 kill/reap、断开超时不重复关闭及共享清理预算。
+- 回流评审浏览器专项：3 passed；覆盖本地附件、空预览，以及 1400×800、1120×640、933×533、632×570 四档视口九视图无页面级溢出、评审模块和运行文件列表内部滚动。
+- 变异浏览器回归在独立 pytest 进程中通过固定入口、服务持久化、下拉启动/停止与证据图；并行打包负载下出现 `cleanup_unknown` 的协作停止项，在无负载复测中通过，未放宽保守清理判定。
+- `compileall` 与根仓库、工作台 `git diff --check` 通过。常见警告为 Gradio 5.50 弃用警告和 `.pytest_cache` 权限警告。
+- 最终 PyInstaller 构建通过，bundled `qoderclicn.exe --version` 返回 `1.1.79`；frozen 纯服务在 7862 冷启动，上下文为 `qoder` / `auto`。1400×800 与 632×570 两档九视图均无页面级溢出，评审双模块内部滚动、隐藏控件缺席与 `page_errors=[]` 通过；证据为 `debug/scratch/workbench/round17-frozen-review.png` 和 `round17-frozen-smoke.json`。
+- frozen 真实 Gradio 下拉启动/停止/证据图专项：1 passed；终态 `stopped` / `cancelled`，`cleanup_unknown` 未设置，restore、close 与 proof SHA-256 展示通过，页面无脚本错误；证据为 `debug/screenshots/workbench/frozen-round17/mutation-dropdown.{png,json}`；页面“退出服务”点击后 30 秒内端口仍未关闭，本次临时服务进程已由验收方终止并确认 7862 关闭，未宣称优雅退出通过。
+- 真实 Qoder 登录、模型目录、Credits、计费对话及真实百炼生成/登记未验收；mock 回归不作为生产验收结论。
+
+---
+
 # 工作台迭代报告（第十六轮 · 总评横向评审 · 2026-11-30 · v2.2）
 
 > 本轮目标：把总评改为跨文件、跨环节质量门禁，独立维护业务知识，并按 manifest 批次登记多锚点 RV 事项；不执行真实百炼请求。

@@ -17,7 +17,7 @@ from .common import list_choices, list_files, list_test_choices, read_text
 # 脚本运行视图
 # ---------------------------------------------------------------------------
 def build_runner_view(timer: gr.Timer) -> gr.Group:
-    with gr.Group(visible=False) as view:
+    with gr.Group(visible=False, elem_classes=["runner-view", "view-panel"]) as view:
         gr.Markdown(
             "### 脚本运行\n\n"
             "通过 subprocess 调用项目虚拟环境 pytest（默认 msedge 无头）。"
@@ -27,62 +27,68 @@ def build_runner_view(timer: gr.Timer) -> gr.Group:
         )
         with gr.Row():
             with gr.Column(scale=1):
-                run_all = gr.Checkbox(label="全量运行 pipeline/04-test-scripts/", value=False)
+                run_all = gr.Checkbox(label="全量运行", value=False)
+                marker_dd = gr.Dropdown(
+                    label="优先级过滤（-m）", choices=["", "p0", "p1", "p2"],
+                    value="", interactive=True,
+                )
+                headed_cb = gr.Checkbox(label="有头模式（--headed，调试用）", value=False)
                 test_files = gr.CheckboxGroup(
                     label="选择测试文件",
                     choices=list_test_choices(),
                     value=[],
                     interactive=True,
                     show_select_all=True,
-                    elem_classes=["cases-list"],    # 一行一个 + 长名换行 + 限高滚动（与脚本生成的 cases-grid 区分）
+                    elem_classes=["cases-list"],
                 )
-                marker_dd = gr.Dropdown(
-                    label="优先级过滤（-m）", choices=["", "p0", "p1", "p2"],
-                    value="", interactive=True,
-                )
-                channel_dd = gr.Dropdown(
-                    label="浏览器渠道", choices=["msedge", "chromium"], value="msedge",
-                    info="chromium 需 ms-playwright 缓存（当前缺失，默认 msedge）",
-                )
-                headed_cb = gr.Checkbox(label="有头模式（--headed，调试用）", value=False)
-                btn = gr.Button("运行 pytest", variant="primary")
-                btn_stop = gr.Button("停止", variant="stop")
+                with gr.Row():
+                    btn = gr.Button("运行 pytest", variant="primary")
+                    btn_stop = gr.Button("停止", variant="stop", interactive=False)
                 job_id = gr.State(None)
             with gr.Column(scale=2):
                 status = gr.Markdown("")
-                summary_md = gr.Markdown("暂无结果数据")
-                log = gr.Code(label="实时日志", lines=16, language=None)
+                summary_md = gr.Markdown("暂无结果数据", elem_classes=["result-scroll"])
+                log = gr.Code(label="实时日志", lines=16, language=None, elem_classes=["log-scroll"])
                 cases_df = gr.DataFrame(
                     label="用例结果", interactive=False, wrap=True, max_height=420,
+                    elem_classes=["result-scroll"],
                 )
 
-        def on_start(run_all_flag, files, marker, channel, headed):
+        def on_start(run_all_flag, files, marker, headed):
             targets = ["pipeline/04-test-scripts/"] if run_all_flag else list(files or [])
             if not targets:
                 return None, "请勾选全量运行或选择至少一个测试文件"
             try:
                 job = get_job_manager().start_pytest(
-                    targets=targets, marker=marker or "", headed=headed, channel=channel or "msedge",
+                    targets=targets, marker=marker or "", headed=headed, channel="msedge",
                 )
             except RuntimeError as exc:
                 return None, f"启动失败：{exc}"
             return job.id, f"已启动：{job.title}（任务 {job.id}）"
 
-        btn.click(on_start, inputs=[run_all, test_files, marker_dd, channel_dd, headed_cb],
+        btn.click(on_start, inputs=[run_all, test_files, marker_dd, headed_cb],
                   outputs=[job_id, status])
+        run_all.change(
+            lambda enabled: gr.update(interactive=not enabled), inputs=[run_all],
+            outputs=[test_files], show_progress="hidden",
+        )
 
         def on_stop(job_id_value: str):
-            get_job_manager().stop(job_id_value or "")
+            from .common import stop_task_message
+            return stop_task_message(job_id_value)
 
-        btn_stop.click(on_stop, inputs=[job_id], outputs=[], show_progress="hidden")
+        btn_stop.click(on_stop, inputs=[job_id], outputs=[status], show_progress="hidden")
 
         def refresh_summary(job):
             summary = (job.meta.get("summary") if job else None) or {}
             return format_summary_md(summary), _cases_table(summary)
 
         from .common import make_poll_outputs
-        tick = make_poll_outputs(job_id, status, log, extra_fn=refresh_summary)
-        timer.tick(tick, inputs=[job_id], outputs=[status, log, summary_md, cases_df],
+        tick = make_poll_outputs(
+            job_id, status, log,
+            extra_fn=lambda job: (*refresh_summary(job), gr.update(interactive=bool(job and job.status == "running"))),
+        )
+        timer.tick(tick, inputs=[job_id], outputs=[status, log, summary_md, cases_df, btn_stop],
                    show_progress="hidden")
         return view
 
@@ -104,7 +110,7 @@ def _cases_table(summary: dict) -> list[list]:
 # 结果报告视图
 # ---------------------------------------------------------------------------
 def build_reports_view(timer: gr.Timer) -> gr.Group:
-    with gr.Group(visible=False) as view:
+    with gr.Group(visible=False, elem_classes=["reports-view", "view-panel"]) as view:
         gr.Markdown(
             "### 结果报告\n\n"
             "回看历史 pytest 运行（junitxml 解析 + `pipeline/05-results/reports/` 落盘文件），"
@@ -187,7 +193,7 @@ def _failures_gallery() -> list[tuple[str, str]]:
 # 项目上下文视图
 # ---------------------------------------------------------------------------
 def build_context_view(timer: gr.Timer) -> gr.Group:
-    with gr.Group(visible=False) as view:
+    with gr.Group(visible=False, elem_classes=["context-view", "view-panel"]) as view:
         gr.Markdown(
             f"### 项目上下文\n\n"
             f"项目根目录：`{config.PROJECT_ROOT}` ｜ "

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import gradio as gr
 
-from .. import config, skill_advice
+from .. import config
 from ..jobs import get_job_manager
 from .common import (
     bind_task_area,
@@ -25,15 +25,15 @@ from .common import (
 # 测试点分析视图
 # ---------------------------------------------------------------------------
 def build_analysis_view(timer: gr.Timer, provider_state: gr.State, model_state: gr.State) -> dict:
-    """构建测试点分析视图：单选截图 + 内嵌任务区（含文档预览） + 完善 SKILL 区。"""
-    _advice_files = list_choices(config.DIR_TEST_POINTS, (".md",))
-    with gr.Group(visible=False) as view:
+    """构建测试点分析视图：单选截图 + 内嵌任务区与文档预览。"""
+    _point_files = list_choices(config.DIR_TEST_POINTS, (".md",))
+    with gr.Group(visible=False, elem_classes=["analysis-view", "view-panel"]) as view:
         gr.Markdown(
             "### 测试点分析　选择 `pipeline/01-screenshots/` 中的截图（单选），"
             "输出测试点文档到 `pipeline/02-test-points/`。"
         )
         with gr.Row():
-            with gr.Column(scale=1):
+            with gr.Column(scale=1, elem_classes=["analysis-controls", "scroll-area"]):
                 btn_refresh = gr.Button("刷新截图列表", size="sm")
                 shots_radio = gr.Radio(
                     label="选择截图",
@@ -46,9 +46,13 @@ def build_analysis_view(timer: gr.Timer, provider_state: gr.State, model_state: 
                 btn_start = gr.Button("开始分析", variant="primary")
             with gr.Column(scale=1):
                 area = build_task_area()
-                # 与用例生成同模式：任务区下方 + 限高框内滚动；初始值对齐 Dropdown 自动预选
-                advice_preview = gr.Code(
-                    value=read_text(_advice_files[0][1]) if _advice_files else "",
+                with gr.Row():
+                    point_dd = gr.Dropdown(
+                        label="测试点文档", choices=_point_files, interactive=True, scale=3,
+                    )
+                    point_refresh = gr.Button("刷新文档", size="sm", scale=0)
+                point_preview = gr.Code(
+                    value=read_text(_point_files[0][1]) if _point_files else "",
                     label="文档内容预览", language="markdown",
                     interactive=False, wrap_lines=True,
                     elem_classes=["preview-scroll"],
@@ -83,60 +87,16 @@ def build_analysis_view(timer: gr.Timer, provider_state: gr.State, model_state: 
             outputs=[area["job_id"], area["status_md"]], show_progress="hidden",
         )
 
-        # ---------------- 完善 SKILL（基于测试点文档中的完善建议） ----------------
-        with gr.Accordion("完善 SKILL（提取文档完善建议 → 进聊天讨论方案）", open=True):
-            gr.Markdown(
-                "提取文档「Skill 完善建议」章节的未知组件/未知场景，"
-                "进聊天讨论完善方案（先出方案，确认后改 `.claude/skills/*.md`）。"
-            )
-            advice_dd = gr.Dropdown(
-                label="测试点文档",
-                choices=_advice_files,
-                interactive=True,
-            )
-            with gr.Row():
-                btn_advice_refresh = gr.Button("刷新文档列表", size="sm")
-                btn_extract = gr.Button("提取完善建议", size="sm", variant="secondary")
-                btn_discuss = gr.Button("进聊天讨论方案", size="sm", variant="primary")
-            advice_md = gr.Markdown("", elem_classes=["advice-table"])
-            advice_state = gr.State([])
-
-        btn_advice_refresh.click(
+        point_dd.change(
+            lambda p: read_text(p) if p else "", inputs=[point_dd],
+            outputs=[point_preview], show_progress="hidden",
+        )
+        point_refresh.click(
             lambda: gr.update(choices=list_choices(config.DIR_TEST_POINTS, (".md",))),
-            outputs=[advice_dd],
+            outputs=[point_dd],
         )
 
-        # 选中测试点文档 → 右列预览原文
-        advice_dd.change(
-            lambda p: read_text(p) if p else "", inputs=[advice_dd],
-            outputs=[advice_preview], show_progress="hidden",
-        )
-
-        def on_extract(md_path):
-            if not md_path:
-                return "请先选择测试点文档", []
-            suggestions = skill_advice.extract_suggestions(md_path)
-            return skill_advice.format_suggestions_md(suggestions), suggestions
-
-        btn_extract.click(
-            on_extract, inputs=[advice_dd], outputs=[advice_md, advice_state],
-            show_progress="hidden",
-        )
-
-        def discuss_prefill(md_path, suggestions, msg_value):
-            """进聊天讨论方案：切视图由 __init__ 的按钮链处理，本函数把讨论 prompt 预填进消息栏（不自动发送）。"""
-            prompt = skill_advice.build_discussion_prompt(md_path, suggestions or [])
-            files = (msg_value or {}).get("files") or []   # 保留用户已贴的附件
-            if suggestions:
-                hint = "已填入讨论内容（消息栏），请核对补充后手动发送"
-            else:
-                hint = "该文档未提取到完善建议，已填入基础引导（可直接发送）"
-            return gr.update(value={"text": prompt, "files": files}), hint
-
-        return {
-            "view": view, "task": area,
-            "advice": {"btn": btn_discuss, "inputs": [advice_dd, advice_state], "fn": discuss_prefill},
-        }
+        return {"view": view, "task": area}
 
 
 # ---------------------------------------------------------------------------
@@ -144,7 +104,7 @@ def build_analysis_view(timer: gr.Timer, provider_state: gr.State, model_state: 
 # ---------------------------------------------------------------------------
 def build_cases_view(timer: gr.Timer, provider_state: gr.State, model_state: gr.State) -> dict:
     # elem_classes=["cases-view"]：右列弹性布局锚点（预览占满剩余高、单层滚动，见 __init__ CSS）
-    with gr.Group(visible=False, elem_classes=["cases-view"]) as view:
+    with gr.Group(visible=False, elem_classes=["cases-view", "view-panel"]) as view:
         gr.Markdown(
             "### 用例生成　选择 `pipeline/02-test-points/` 测试点文档（最新在前），"
             "生成标准 12 列用例 Excel 到 `pipeline/03-test-cases/`。"
@@ -210,7 +170,7 @@ def build_cases_view(timer: gr.Timer, provider_state: gr.State, model_state: gr.
 # 脚本生成视图
 # ---------------------------------------------------------------------------
 def build_scripts_view(timer: gr.Timer, provider_state: gr.State, model_state: gr.State) -> dict:
-    with gr.Group(visible=False) as view:
+    with gr.Group(visible=False, elem_classes=["cases-view", "scripts-view", "view-panel"]) as view:
         gr.Markdown(
             "### 脚本生成　选择 `pipeline/03-test-cases/` 用例 Excel，"
             "按编号前缀路由 script-func / script-ui 生成 pytest 脚本到 `pipeline/04-test-scripts/`。"

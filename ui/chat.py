@@ -133,7 +133,7 @@ def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.Stat
                      provider_state: gr.State, model_state: gr.State,
                      session_state: gr.State) -> tuple[gr.Group, dict]:
     """构建聊天主面板，返回 (面板 Group, 组件引用) 供侧边栏切换与外部联动。"""
-    with gr.Group(elem_classes=["chat-view"]) as panel:
+    with gr.Group(elem_classes=["chat-view", "view-panel"]) as panel:
         cursor_state = gr.State(0)  # 任务事件渲染游标（持久）
         chatbot = gr.Chatbot(
             type="messages",
@@ -151,7 +151,7 @@ def build_chat_panel(timer: gr.Timer, active_job: gr.State, active_view: gr.Stat
             label="消息",
             lines=5, max_lines=12,          # 预填讨论 prompt 时可撑开，flex 布局下对话区自动让位
         )
-        with gr.Row():
+        with gr.Row(visible=False):
             btn_copy_context = gr.Button("生成上下文到 Qoder", size="sm", scale=0)
             qoder_context = gr.Textbox(
                 label="可复制上下文（不含令牌、日志和任务原文）",

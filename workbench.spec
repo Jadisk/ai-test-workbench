@@ -55,7 +55,6 @@ a = Analysis(
         "workbench.auth",
         "workbench.mutation_service",
         "workbench.review_service",
-        "workbench.skill_advice",
         "workbench.chat_log",
         "workbench.ui",
         "workbench.ui.chat",

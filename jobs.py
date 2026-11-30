@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -51,6 +52,16 @@ class Job:
         # 结构化事件流（仅内存，供聊天主面板渲染工具调用与输出；不落盘）
         self.events: list[dict] = []
         self._save_lock = threading.Lock()
+        self._stop_event = threading.Event()
+
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_event.is_set() or bool(self.meta.get("stop_requested"))
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+        self.meta["stop_requested"] = True
+        self.meta.setdefault("stop_state", "cancel_requested")
 
     # -- 持久化 --------------------------------------------------------------
     @property
@@ -105,6 +116,9 @@ class Job:
         job.meta = data.get("meta") or {}
         job.events = []
         job._save_lock = threading.Lock()
+        job._stop_event = threading.Event()
+        if job.meta.get("stop_requested"):
+            job._stop_event.set()
         return job
 
     # -- 日志 ----------------------------------------------------------------
@@ -145,6 +159,7 @@ class JobManager:
         config.DIR_REPORTS.mkdir(parents=True, exist_ok=True)
         self._jobs: dict[str, Job] = {}
         self._procs: dict[str, object] = {}   # job_id → AgentStream / Popen / 子进程 holder
+        self._procs_lock = threading.Lock()
         self._locks = {
             "agent": threading.Lock(),
             "pytest": threading.Lock(),
@@ -265,13 +280,24 @@ class JobManager:
 
     # -- AI 任务线程 ------------------------------------------------------------
     def _run_agent(self, job: Job, prompt: str) -> None:
-        if job.provider == "qoder":
-            stream = qoder_api.QoderStream(prompt, model=job.model)
-        else:
-            stream = claude_api.ClaudeStream(prompt)
-        self._procs[job.id] = stream
+        stream = None
         saw_error = False
         try:
+            if job.stop_requested:
+                self._mark_stopped_before_start(job, job.provider)
+                return
+            if job.provider == "qoder":
+                stream = qoder_api.QoderStream(prompt, model=job.model)
+            else:
+                stream = claude_api.ClaudeStream(prompt)
+            self._procs[job.id] = stream
+            # Close the registration-to-iteration race: a stop request received
+            # after construction must still prevent the first SDK/CLI call.
+            if job.stop_requested:
+                stream.stop()
+                self._mark_stopped_before_start(job, job.provider)
+                return
+
             job.log(f"启动 {job.provider} 任务：{job.title}")
             for event in stream:
                 job.events.append(event)
@@ -287,28 +313,75 @@ class JobManager:
             job.exit_code = getattr(stream, "exit_code", None)
             if job.exit_code is None and proc is not None:
                 job.exit_code = proc.returncode
-            if job.status == "stopped":
-                pass
+            if self._agent_cleanup_unknown(stream):
+                self._mark_agent_cleanup_unknown(job)
+            elif job.stop_requested or job.status == "stopped":
+                self._finalize_agent_stop(job, stream)
             elif saw_error or job.result_text is None or job.exit_code not in (0, None):
                 job.status = "error"
             else:
                 job.status = "done"
             job.log(f"任务结束 status={job.status} exit={job.exit_code}")
         except Exception as exc:
-            job.status = "error"
+            if stream is not None and self._agent_cleanup_unknown(stream):
+                self._mark_agent_cleanup_unknown(job)
+            else:
+                job.status = "stopped" if job.stop_requested else "error"
+                if job.stop_requested:
+                    job.meta["stop_state"] = "stopped"
             job.log(f"任务异常：{qoder_api.sanitize_error(exc)}")
         finally:
-            stderr_tail = stream.stderr_lines()
-            if stderr_tail:
-                job.log(f"{job.provider} stderr（尾部）：\n" + "\n".join(stderr_tail[-10:]))
+            cleanup_unknown = stream is not None and self._agent_cleanup_unknown(stream)
+            if cleanup_unknown:
+                try:
+                    stream.stop()
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("AI 执行器收尾停止失败：%s", type(exc).__name__)
+                cleanup_unknown = self._agent_cleanup_unknown(stream)
+            try:
+                if stream is not None:
+                    stderr_tail = stream.stderr_lines()
+                    if stderr_tail:
+                        job.log(f"{job.provider} stderr（尾部）：\n" + "\n".join(stderr_tail[-10:]))
+            except Exception as exc:
+                logging.getLogger(__name__).warning("AI stderr 收尾失败：%s", type(exc).__name__)
+            if cleanup_unknown:
+                try:
+                    self._mark_agent_cleanup_unknown(job)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("AI 清理未知状态落日志失败：%s", type(exc).__name__)
+            elif job.meta.get("stop_state") == "cleanup_unknown":
+                job.meta["cleanup_unknown"] = False
+                if job.stop_requested:
+                    job.status = "stopped"
+                    job.meta["stop_state"] = "stopped"
+                else:
+                    job.status = "error"
+                    job.meta["stop_state"] = "error"
             job.finished_at = _now()
-            job.save()
-            self._procs.pop(job.id, None)
-            self._locks["agent"].release()
+            try:
+                job.save()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("AI 任务终态落盘失败：%s", type(exc).__name__)
+            if not cleanup_unknown:
+                self._release_agent(job, stream)
+
+    def _release_agent(self, job: Job, stream) -> None:
+        with self._procs_lock:
+            if self._procs.get(job.id) is not stream:
+                if stream is not None:
+                    return
+            else:
+                self._procs.pop(job.id, None)
+            if self._locks["agent"].locked():
+                self._locks["agent"].release()
 
     # -- pytest 任务线程 ----------------------------------------------------------
     def _run_pytest(self, job: Job) -> None:
         try:
+            if job.stop_requested:
+                self._mark_stopped_before_start(job, "pytest")
+                return
             cmd = pytest_api.build_pytest_cmd(
                 targets=job.meta["targets"],
                 marker=job.meta.get("marker", ""),
@@ -316,6 +389,9 @@ class JobManager:
                 channel=job.meta.get("channel", "msedge"),
                 junitxml=Path(job.meta["junitxml"]),
             )
+            if job.stop_requested:
+                self._mark_stopped_before_start(job, "pytest")
+                return
             job.log("启动 pytest：" + " ".join(cmd))
             proc_holder: dict = {}
             self._procs[job.id] = proc_holder
@@ -323,17 +399,23 @@ class JobManager:
             def on_line(line: str) -> None:
                 job.log(line)
 
+            def on_process(proc) -> None:
+                proc_holder["proc"] = proc
+                # If stop raced with Popen, terminate as soon as the real
+                # handle becomes visible instead of leaving pytest running.
+                if job.stop_requested and proc.poll() is None:
+                    proc.terminate()
+
             # 先注册真实句柄，再逐行读取；停止按钮可立即定位进程。
-            job.exit_code = pytest_api.run_pytest_stream(
-                cmd,
-                on_line,
-                on_process=lambda proc: proc_holder.__setitem__("proc", proc),
-            )
+            job.exit_code = pytest_api.run_pytest_stream(cmd, on_line, on_process=on_process)
             proc_holder.clear()
 
             summary = pytest_api.parse_junitxml(Path(job.meta["junitxml"]))
             job.meta["summary"] = summary
-            if job.status != "stopped":  # 手动停止：保持 stopped，不覆盖为 error
+            if job.stop_requested or job.status == "stopped":  # 手动停止：保持 stopped，不覆盖为 error
+                job.status = "stopped"
+                job.meta["stop_state"] = "stopped"
+            else:
                 job.status = "done" if job.exit_code in (0, 1) else "error"
             # 退出码 0=全过 1=有用例失败（属正常完成）；2+=收集/中断错误
             job.log(
@@ -342,7 +424,9 @@ class JobManager:
                 f"错误 {summary['error']} / 跳过 {summary['skipped']}"
             )
         except Exception as exc:
-            job.status = "error"
+            job.status = "stopped" if job.stop_requested else "error"
+            if job.stop_requested:
+                job.meta["stop_state"] = "stopped"
             job.log(f"任务异常：{exc}")
         finally:
             job.finished_at = _now()
@@ -365,15 +449,92 @@ class JobManager:
             self._locks["pytest"].release()
 
     # -- 停止 -----------------------------------------------------------------
+    def _mark_stopped_before_start(self, job: Job, executor: str) -> None:
+        job.status = "stopped"
+        job.exit_code = -15
+        job.meta["stop_state"] = "stopped"
+        job.log(f"已在 {executor} 执行器启动前停止，未发起模型调用或 pytest")
+        job.save()
+
+    def _agent_cleanup_unknown(self, stream) -> bool:
+        if getattr(stream, "exit_code", None) is not None:
+            wait = getattr(stream, "wait", None)
+            if callable(wait):
+                wait()
+        if getattr(stream, "cleanup_unknown", False):
+            return True
+        is_running = getattr(stream, "is_running", None)
+        return callable(is_running) and is_running()
+
+    def _mark_agent_cleanup_unknown(self, job: Job) -> None:
+        job.status = "running"
+        job.meta["stop_state"] = "cleanup_unknown"
+        job.meta["cleanup_unknown"] = True
+        job.log("执行器清理未确认，保留任务互斥锁；可再次点击停止重试")
+
+    def _finalize_agent_stop(self, job: Job, stream) -> None:
+        if self._agent_cleanup_unknown(stream):
+            self._mark_agent_cleanup_unknown(job)
+            return
+        job.status = "stopped"
+        job.meta["stop_state"] = "stopped"
+
+    def stop_state(self, job_id: str) -> str:
+        """Return a UI-friendly cancellation state without changing stop() API."""
+        job = self.get(job_id)
+        if job is None:
+            return "not_found"
+        if job.status != "running":
+            return job.status
+        if job.stop_requested:
+            return str(job.meta.get("stop_state") or "cancel_requested")
+        return "running"
+
     def stop(self, job_id: str) -> bool:
+        """Accept cancellation; return True without claiming an unconfirmed stop.
+
+        A missing real handle records ``cancel_requested`` and leaves the job
+        running until its worker observes the request and finalizes ``stopped``.
+        """
         job = self.get(job_id)
         if job is None or job.status != "running":
             return False
         holder = self._procs.get(job_id)
+        supports_prestart_cancel = job.kind == "pytest" or job.kind in {
+            "claude", "analysis", "cases", "scripts", "skill",
+        }
+        has_real_handle = (
+            isinstance(holder, (claude_api.ClaudeStream, qoder_api.QoderStream))
+            or (isinstance(holder, dict) and "proc" in holder)
+        )
+        if not supports_prestart_cancel and not has_real_handle:
+            # External mutation/review jobs keep their stricter legacy
+            # contract: only a real process handle confirms a stop request.
+            return False
+
+        job.request_stop()
+        job.meta["stop_state"] = "cancel_requested"
+        job.log("收到停止指令，等待执行器确认")
+        job.save()
+
+        confirmed = False
         if isinstance(holder, (claude_api.ClaudeStream, qoder_api.QoderStream)):
             if isinstance(holder, claude_api.ClaudeStream) and holder.proc is None:
-                return False
-            holder.stop()
+                return True
+            try:
+                holder.stop()
+            except Exception as exc:
+                job.log(f"停止执行器失败：{qoder_api.sanitize_error(exc)}")
+                return True
+            is_running = getattr(holder, "is_running", None)
+            confirmed = (
+                callable(is_running)
+                and not is_running()
+                and not getattr(holder, "cleanup_unknown", False)
+            )
+            if not confirmed:
+                job.meta["cleanup_unknown"] = True
+                job.save()
         elif isinstance(holder, dict) and "proc" in holder:
             proc = holder["proc"]
             cancel = holder.get("cancel")
@@ -396,16 +557,25 @@ class JobManager:
                     job.meta["cleanup_unknown"] = True
             try:
                 proc.wait(timeout=2.0)
+                confirmed = True
             except subprocess.TimeoutExpired:
                 job.meta["cleanup_unknown"] = True
             except OSError:
-                if proc.poll() is None:
-                    return False
+                if proc.poll() is not None:
+                    confirmed = True
         else:
-            return False
+            return True
+
+        if not confirmed:
+            return True
         job.status = "stopped"   # 中性终态：收尾线程见到 stopped 不再覆盖为 error
-        job.log("⚠ 收到停止指令")
+        job.meta["stop_state"] = "stopped"
         job.save()
+        if (
+            job.finished_at
+            and isinstance(holder, (claude_api.ClaudeStream, qoder_api.QoderStream))
+        ):
+            self._release_agent(job, holder)
         return True
 
 

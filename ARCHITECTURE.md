@@ -21,6 +21,7 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 
 - `config.AI_PROVIDER` 仅允许 `qoder` / `claude`；聊天、`/` SKILL 和三个生成视图共用顶部供应商与模型状态。任务记录保存 `provider`、`model`、`agent_session_id`，旧 `claude_session_id` 仅作兼容镜像。
 - Qoder 使用 `qodercn-agent-sdk`，`cwd` 固定为 `config.PROJECT_ROOT`；模型值为 `__account_default__` 时传 `model=None`，由账号默认模型处理，不从 Desktop 私有数据库读取当前选择或历史会话。
+- Windows 下 Qoder SDK 版本探测与 CLI 主进程通过注入的 `SubprocessCLITransport` 子类使用 `CREATE_NO_WINDOW`；该子类依赖 SDK 内部 transport，升级 SDK 时须复核。版本探测终止与回收有界；停止与模型目录超时均有界取消，断开与 fallback 清理共用 deadline，已连接客户端不重复关闭 transport，早期连接失败仍清理认证临时文件。Claude/Qoder 子进程仍存活或清理超时时记录 `cleanup_unknown`，保持 `running`、保留执行器句柄与 agent 互斥锁，允许 Stop 重试；只有确认执行器已退出才复位并释放，且锁由工作线程或 Stop 单所有者释放，避免双重释放。
 - Qoder 认证按 `auto` / `env` / `cli` 配置解析，只使用环境变量 PAT 或 CLI 登录态；令牌不进入任务元数据、日志、URL 或 UI。错误与 stderr 在输出前脱敏。
 - `QoderStream` 每个轮次在守护线程内运行 `asyncio`，通过队列输出统一事件；`ResultMessage.total_credits` 用于 Credits 展示。停止会取消 SDK 任务并断开客户端；已请求停止但尚未连接的轮次不得再发起模型调用。
 - 模型目录与额度通过 `fetch_catalog()` 读取；该操作连接 SDK 但不提交对话 prompt。frozen 包必须同时收集 `qodercn_agent_sdk`、其依赖 `mcp` 和 bundled `qoderclicn.exe`，源码模式通过不能替代 frozen 运行验证。
@@ -51,7 +52,7 @@ launcher.py（exe/窗口入口，pywebview，窗口尺寸在 _open_window）
 
 | 文件 | 职责 | 入口 |
 |---|---|---|
-| ui/__init__.py | **全部 CSS**（`_CSS`）、侧边栏、9 视图常驻 + `visible` 切换、跨视图事件链 | `build_ui()` |
+| ui/__init__.py | **全部 CSS**（`_CSS`）、侧边栏、9 视图懒挂载 + `visible` 切换 | `build_ui()` |
 | ui/chat.py | 聊天视图：chatbot/消息框/实时联想/SKILL 精简渲染/Qoder 上下文复制 | `build_chat_panel(timer, active_job, active_view, provider_state, model_state, session_state)` → `(panel, refs dict)`，refs 含 chatbot/status/msg；session_state 由 build_ui 持有，按 provider 隔离并在供应商切换时重置 |
 | ui/views_gen.py | 测试点分析 / 用例生成 / 脚本生成 | `build_analysis_view` / `build_cases_view` / `build_scripts_view` |
 | ui/views_ops.py | 脚本运行 / 结果报告 / 项目上下文 | `build_runner_view` / `build_reports_view` / `build_context_view` |
@@ -115,6 +116,7 @@ btn.click(_make_switch(idx), outputs=[*view_groups, *sidebar_buttons]).success(f
 21. **Gradio Gallery 不能直接渲染 API 相对 URL 或 data URI**（2026-11-29 v2.0 实证）：两者都会被误当成本地文件并转成 `/gradio_api/file=D:/...`。需要展示经后端鉴权、MIME 与哈希校验的图片时，由授权回调读取字节并用 `gr.HTML` 渲染 data URI；caption 必须 `html.escape`，不要用 Gallery 绕开证据读取边界。
 22. **frozen 评审入口依赖 `openai` SDK**（2026-11-29 v2.0 实证）：`src/bailian_client.py` 由固定入口动态加载，frozen 包必须收集 `openai`；只在源码环境测试无法发现漏打包，打包后需验证评审服务可加载。
 23. **Gradio SSE 长连接会阻止 Uvicorn 默认停机**（2026-11-29 v2.0 实证）：仅设置 `should_exit` 会停在 `Waiting for connections to close`。`app.py` 与 `launcher.py` 均须设置 `timeout_graceful_shutdown=5`，宽限后允许取消 SSE 任务并以退出码 0 结束；停机后的宽限取消日志与停机前运行时 Traceback 应区分验收。
+24. **Gradio 隐藏组件与 flex 子表单的尺寸约束**（2026-11-30 v2.3 实证）：`visible=False` 的 Row 及其子组件不会进入当前 DOM，不能用 Playwright 的隐藏元素计数证明按钮仍在页面上；应分别用构建结构测试与可见性测试。flex column 内的组件外层 `.form` 默认 `flex: 0 0 auto`，会按内容撑宽，单设 `min-width: 0` 不足；模块直接子项与表单需 `width: 100%; min-width: 0; box-sizing: border-box`。窄屏双列空间不足时用普通类选择器的 `@media` 将行改为纵向并让两列各自 `overflow-y: auto`；本轮已实测普通类媒体查询生效（与坑 16 的 `:root` 变量限制不矛盾）。
 
 ## 验证惯例
 

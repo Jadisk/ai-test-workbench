@@ -77,7 +77,7 @@ def _run_detail(key: str | None) -> tuple[str, str]:
 
 
 def build_mutation_view(timer: gr.Timer) -> gr.Group:
-    with gr.Group(visible=False) as view:
+    with gr.Group(visible=False, elem_classes=["mutation-view", "view-panel"]) as view:
         gr.Markdown(
             "### 变异测试\n\n"
             "只读取正式冻结种子与人工授权 binding；工作台仅调用 SKILL 固定入口。"
@@ -92,8 +92,8 @@ def build_mutation_view(timer: gr.Timer) -> gr.Group:
                 btn_stop = gr.Button("停止任务", variant="stop", interactive=False)
                 job_id = gr.State(None)
                 status_md = gr.Markdown("暂无变异任务")
-                log = gr.Code(label="协议与诊断日志", lines=12, language=None)
-            with gr.Column(scale=2):
+                log = gr.Code(label="协议与诊断日志", lines=12, language=None, elem_classes="review-log")
+            with gr.Column(scale=2, elem_classes="scroll-area"):
                 runs_dd = gr.Dropdown(label="历史运行", choices=_run_choices(), interactive=True)
                 detail_md = gr.Markdown("请选择历史运行。")
                 proof_html = gr.HTML("<p>请选择历史运行。</p>", label="证据图")
@@ -119,9 +119,8 @@ def build_mutation_view(timer: gr.Timer) -> gr.Group:
             return job.id, f"已启动：{job.title}", gr.update(interactive=True)
 
         def stop(job_id_value):
-            from ..jobs import get_job_manager
-            stopped = get_job_manager().stop(job_id_value or "")
-            return "已发送停止指令" if stopped else "任务不存在、已结束或尚无真实子进程句柄"
+            from .common import stop_task_message
+            return stop_task_message(job_id_value)
 
         def select_run(key):
             return _run_detail(key)

@@ -10,10 +10,16 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
+import threading
 from typing import Iterator, Optional
 
 from . import config
+
+
+_ITER_POLL_SECONDS = 0.2
+_PROCESS_WAIT_SECONDS = 2.0
 
 
 def build_claude_cmd(resume_session: Optional[str] = None) -> list[str]:
@@ -107,11 +113,18 @@ class ClaudeStream:
         self.session_id: Optional[str] = None
         self.proc: Optional[subprocess.Popen] = None
         self._stderr: Optional[_DrainThread] = None  # stderr 排空线程（stderr_lines() 取排查内容）
+        self._stdout_queue: queue.Queue = queue.Queue()
+        self._stdout_thread: Optional[threading.Thread] = None
         self._pending_tools: dict[str, str] = {}  # tool_use_id → 工具名（用于匹配 tool_result）
+        self._stop_requested = threading.Event()
+        self.cleanup_unknown = False
 
     def __iter__(self) -> Iterator[dict]:
         if self.proc is not None:
             raise RuntimeError("ClaudeStream 不可重复迭代，请重新创建实例")
+        if self._stop_requested.is_set():
+            yield {"kind": "exit", "code": -15}
+            return
         cmd = build_claude_cmd(self.resume_session)
         try:
             self.proc = subprocess.Popen(
@@ -131,6 +144,11 @@ class ClaudeStream:
             yield {"kind": "exit", "code": -1}
             return
 
+        if self._stop_requested.is_set():
+            self.stop()
+            yield {"kind": "exit", "code": -15}
+            return
+
         # prompt 经 stdin 传入并关闭：绕开 cmd 批处理 shim 的命令行截断；管道满时
         # claude 会持续消费 stdin 直至 EOF，不会死锁。写入失败（如进程秒退）不致命，
         # 错误由后续 stdout/stderr 事件呈现
@@ -143,16 +161,52 @@ class ClaudeStream:
         stderr_thread = _DrainThread(self.proc.stderr)
         self._stderr = stderr_thread  # 暴露给 stderr_lines()：任务异常时落日志排查
         stderr_thread.start()
+        self._stdout_thread = threading.Thread(target=self._read_stdout, name="claude-stdout", daemon=True)
+        self._stdout_thread.start()
         try:
             yield from self._iter_events()
         finally:
-            code = self.proc.wait()
-            stderr_thread.join(timeout=2)
+            try:
+                code = self.proc.wait(timeout=_PROCESS_WAIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                kill_process_tree(self.proc.pid)
+                self.cleanup_unknown = True
+                try:
+                    code = self.proc.wait(timeout=_PROCESS_WAIT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    code = -15
+            stderr_thread.join(timeout=_PROCESS_WAIT_SECONDS)
+            if self._stdout_thread is not None:
+                self._stdout_thread.join(timeout=_ITER_POLL_SECONDS)
+            if not self.is_running():
+                self.cleanup_unknown = False
             yield {"kind": "exit", "code": code}
 
-    def _iter_events(self) -> Iterator[dict]:
+    def _read_stdout(self) -> None:
         assert self.proc and self.proc.stdout
-        for raw_line in self.proc.stdout:
+        try:
+            for line in self.proc.stdout:
+                self._stdout_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            self._stdout_queue.put(None)
+
+    def _iter_lines(self) -> Iterator[str]:
+        assert self.proc
+        while True:
+            try:
+                line = self._stdout_queue.get(timeout=_ITER_POLL_SECONDS)
+            except queue.Empty:
+                if self._stop_requested.is_set() or self.proc.poll() is not None:
+                    break
+                continue
+            if line is None:
+                break
+            yield line
+
+    def _iter_events(self) -> Iterator[dict]:
+        for raw_line in self._iter_lines():
             line = raw_line.strip()
             if not line:
                 continue
@@ -208,18 +262,26 @@ class ClaudeStream:
 
     def stop(self) -> None:
         """先请求终止，宽限后升级到进程树强杀（幂等）。"""
+        self._stop_requested.set()
         proc = self.proc
         if proc is None or proc.poll() is not None:
+            self.cleanup_unknown = False
             return
         try:
             proc.terminate()
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=_PROCESS_WAIT_SECONDS)
         except subprocess.TimeoutExpired:
             kill_process_tree(proc.pid)
             try:
-                proc.wait(timeout=2.0)
+                proc.wait(timeout=_PROCESS_WAIT_SECONDS)
             except subprocess.TimeoutExpired:
-                pass
+                self.cleanup_unknown = True
+        if not self.is_running():
+            self.cleanup_unknown = False
+
+    def is_running(self) -> bool:
+        proc = self.proc
+        return proc is not None and proc.poll() is None
 
     def stderr_lines(self) -> list[str]:
         """子进程 stderr 已收集的行（最多 50 行，任务结束/异常时落日志用于排查）。"""

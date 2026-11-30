@@ -216,6 +216,27 @@ def poll_status_md(job_id: str) -> str:
     return poll_job(job_id)["status_md"]
 
 
+def stop_task_message(job_id: str | None) -> str:
+    manager = get_job_manager()
+    job = manager.get(job_id or "")
+    if job is None:
+        return "任务不存在"
+    if job.status != "running":
+        return f"任务已结束：{status_badge(job.status)}"
+    if manager.stop(job_id or ""):
+        state = manager.stop_state(job_id or "")
+        if state == "stopped":
+            return "任务已停止"
+        if state == "cancel_requested":
+            return "已登记停止请求，正在等待执行器响应…"
+        if state == "cleanup_unknown":
+            return "执行器清理未确认，可再次点击停止重试"
+        return "正在停止任务…"
+    if job.meta.get("stop_requested"):
+        return "已登记停止请求，正在等待执行器响应…"
+    return "停止失败：尚无法取得真实执行句柄，请稍后重试"
+
+
 def make_poll_outputs(job_id_state, status_md, log_component, extra_fn: Optional[callable] = None):
     """构造标准轮询回调（状态 + 日志 + 可选扩展输出）。
 
@@ -300,7 +321,7 @@ def bind_task_area(timer: gr.Timer, area: dict) -> None:
         if job is None:
             running = get_job_manager().running()
             hint = f" ｜ 全局运行中：{running[0].title}" if running else ""
-            return f"本页签暂无任务{hint}", "", ""
+            return f"本页签暂无任务{hint}", "", "", gr.update(interactive=False)
         progress = compact_progress_md(job.events) if job.status == "running" else ""
         if job.status == "running":
             result = "（任务执行中，结束后在此展示结果概览）"
@@ -308,14 +329,14 @@ def bind_task_area(timer: gr.Timer, area: dict) -> None:
             result = "（任务已手动停止，未产出结果）"
         else:
             result = job.result_text or "（无结果文本）"
-        return info["status_md"], progress, result
+        return info["status_md"], progress, result, gr.update(interactive=job.status == "running")
 
     timer.tick(tick, inputs=[area["job_id"]],
-               outputs=[area["status_md"], area["progress_md"], area["result_md"]],
+               outputs=[area["status_md"], area["progress_md"], area["result_md"], area["stop_btn"]],
                show_progress="hidden")
     area["stop_btn"].click(
-        lambda jid: get_job_manager().stop(jid or ""),
-        inputs=[area["job_id"]], outputs=[], show_progress="hidden",
+        stop_task_message,
+        inputs=[area["job_id"]], outputs=[area["status_md"]], show_progress="hidden",
     )
 
 

@@ -75,20 +75,21 @@ def _draft_md(draft_id: str | None) -> str:
 
 
 def build_review_view(timer: gr.Timer) -> gr.Group:
-    with gr.Group(visible=False) as view:
+    with gr.Group(visible=False, elem_classes=["review-view", "view-panel"]) as view:
         gr.Markdown(
             "### 知识回流评审\n\n"
             "仅读取六个台账与明确勾选的流水线产物；百炼 API 直调，生成草稿后才可单独授权登记。"
             "登记只写 `optimization-ledger/review-ledger.md`，并生成不可覆盖回执。"
         )
         with gr.Row():
-            with gr.Column(scale=1):
+            with gr.Column(scale=1, elem_classes=["review-module", "review-inputs-module"]):
                 btn_snapshot = gr.Button("刷新台账快照", size="sm")
                 snapshot_md = gr.Markdown(_snapshot_md())
                 inputs = gr.CheckboxGroup(
                     label="批准发送的输入文件（最多 20 个）",
                     choices=_input_choices(),
                     interactive=True,
+                    elem_classes="review-inputs",
                 )
                 authorization = gr.Textbox(
                     label="授权单号",
@@ -96,13 +97,13 @@ def build_review_view(timer: gr.Timer) -> gr.Group:
                     interactive=True,
                 )
                 btn_preview = gr.Button("预览授权范围", size="sm")
-                preview_md = gr.Markdown(_preview_md(None))
+                preview_md = gr.Markdown(_preview_md(None), elem_classes="review-scroll")
                 preview_state = gr.State(None)
                 btn_generate = gr.Button("生成总评草稿", variant="primary", interactive=False)
-            with gr.Column(scale=2):
+            with gr.Column(scale=2, elem_classes="review-module"):
                 btn_drafts = gr.Button("刷新草稿", size="sm")
                 drafts = gr.Dropdown(label="总评草稿", choices=_draft_choices(), interactive=True)
-                draft_md = gr.Markdown(_draft_md(None))
+                draft_md = gr.Markdown(_draft_md(None), elem_classes="review-scroll")
                 register_authorization = gr.Textbox(
                     label="登记授权单号（须与草稿一致）",
                     interactive=True,
@@ -111,7 +112,7 @@ def build_review_view(timer: gr.Timer) -> gr.Group:
                 btn_stop = gr.Button("停止任务", variant="stop", interactive=False)
                 job_id = gr.State(None)
                 status_md = gr.Markdown("暂无回流任务")
-                log = gr.Code(label="任务与协议日志", lines=12, language=None)
+                log = gr.Code(label="任务与协议日志", lines=12, language=None, elem_classes="review-log")
 
         def refresh_snapshot():
             return _snapshot_md(), gr.update(choices=_input_choices())
@@ -147,9 +148,8 @@ def build_review_view(timer: gr.Timer) -> gr.Group:
             return job.id, f"已启动：{job.title}", gr.update(interactive=True)
 
         def stop(job_id_value):
-            from ..jobs import get_job_manager
-            stopped = get_job_manager().stop(job_id_value or "")
-            return "已发送停止指令" if stopped else "任务不存在、已结束或尚无真实子进程句柄"
+            from .common import stop_task_message
+            return stop_task_message(job_id_value)
 
         def select_draft(draft_id_value):
             enabled = False

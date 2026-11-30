@@ -6,7 +6,12 @@ import asyncio
 import os
 import queue
 import re
+import subprocess
 import threading
+import time
+from contextlib import suppress
+from functools import lru_cache
+from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from . import config
@@ -18,6 +23,188 @@ def _sdk():
     except ImportError as exc:
         raise RuntimeError("未安装 qodercn-agent-sdk，请按 requirements.txt 安装") from exc
     return sdk
+
+
+_DISCONNECT_TIMEOUT_SECONDS = 2.0
+_STOP_JOIN_TIMEOUT_SECONDS = 3.0
+_CATALOG_CLEANUP_TIMEOUT_SECONDS = 2.0
+_RUNTIME_VERSION_TIMEOUT_SECONDS = 2.0
+_PROCESS_REAP_TIMEOUT_SECONDS = 0.2
+
+
+def _creationflags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+@lru_cache(maxsize=1)
+def _no_window_transport_type():
+    """Return the SDK subprocess transport with hidden Windows consoles.
+
+    The SDK pins its transport as an internal-but-supported injection point.  We
+    keep its authentication, streaming and close implementation, and override
+    only the two process creation sites so neither the version probe nor the
+    bundled CLI can allocate a console window.
+    """
+    from qodercn_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    class NoWindowSubprocessCLITransport(SubprocessCLITransport):
+        async def close(self) -> None:
+            # The SDK client drops its transport reference when connect() fails
+            # before Query creation.  Keep auth-payload cleanup idempotent even
+            # when the base close() takes its no-process early return.
+            try:
+                await super().close()
+            finally:
+                await self._cleanup_auth_payload()
+
+        async def connect(self) -> None:
+            import anyio
+            from qodercn_agent_sdk._errors import CLIConnectionError, CLINotFoundError
+
+            if self._process:
+                return
+
+            self._auth_payload_path = self._create_auth_payload_file()
+            if self._cli_path is None:
+                try:
+                    self._cli_path = await anyio.to_thread.run_sync(self._find_cli)
+                except Exception:
+                    await self._cleanup_auth_payload()
+                    raise
+
+            try:
+                if not os.environ.get("QODER_SKIP_VERSION_CHECK"):
+                    await self._check_runtime_version()
+            except Exception:
+                await self._cleanup_auth_payload()
+                raise
+
+            cmd = self._build_command()
+            try:
+                process_env = self._build_environment()
+                should_pipe_stderr = (
+                    self._options.stderr is not None
+                    or "debug-to-stderr" in self._options.extra_args
+                )
+                stderr_dest = subprocess.PIPE if should_pipe_stderr else None
+                self._process = await anyio.open_process(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_dest,
+                    cwd=self._cwd,
+                    env=process_env,
+                    user=self._options.user,
+                    creationflags=_creationflags(),
+                )
+
+                if self._process.stdout:
+                    from anyio.streams.text import TextReceiveStream
+                    self._stdout_stream = TextReceiveStream(self._process.stdout)
+                if should_pipe_stderr and self._process.stderr:
+                    from anyio.streams.text import TextReceiveStream
+                    self._stderr_stream = TextReceiveStream(self._process.stderr)
+                    self._stderr_task_group = anyio.create_task_group()
+                    await self._stderr_task_group.__aenter__()
+                    self._stderr_task_group.start_soon(self._handle_stderr)
+                if self._process.stdin:
+                    from anyio.streams.text import TextSendStream
+                    self._stdin_stream = TextSendStream(self._process.stdin)
+                self._ready = True
+            except FileNotFoundError as exc:
+                await self._cleanup_auth_payload()
+                if self._cwd and not Path(self._cwd).exists():
+                    error = CLIConnectionError(f"Working directory does not exist: {self._cwd}")
+                    self._exit_error = error
+                    raise error from exc
+                error = CLINotFoundError(f"Qoder CLI not found at: {self._cli_path}")
+                self._exit_error = error
+                raise error from exc
+            except Exception as exc:
+                await self._cleanup_auth_payload()
+                error = CLIConnectionError(f"Failed to start Qoder CLI: {exc}")
+                self._exit_error = error
+                raise error from exc
+
+        async def _check_runtime_version(self) -> None:
+            import logging
+            import re
+            import anyio
+            from qodercn_agent_sdk._errors import CLINotFoundError
+            from qodercn_agent_sdk._internal.transport.subprocess_cli import MINIMUM_RUNTIME_VERSION
+
+            if self._cli_path is None:
+                raise CLINotFoundError("CLI path not resolved. Call connect() first.")
+            version_process = None
+            deadline = time.monotonic() + _RUNTIME_VERSION_TIMEOUT_SECONDS
+            try:
+                with anyio.fail_after(_RUNTIME_VERSION_TIMEOUT_SECONDS):
+                    version_process = await anyio.open_process(
+                        [self._cli_path, "-v"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        creationflags=_creationflags(),
+                    )
+                    if version_process.stdout:
+                        stdout_bytes = await version_process.stdout.receive()
+                        version_output = stdout_bytes.decode().strip()
+                        match = re.match(r"([0-9]+\.[0-9]+\.[0-9]+)", version_output)
+                        if match:
+                            version_parts = [int(x) for x in match.group(1).split(".")]
+                            min_parts = [int(x) for x in MINIMUM_RUNTIME_VERSION.split(".")]
+                            if version_parts < min_parts:
+                                logging.getLogger(__name__).warning(
+                                    "Runtime version %s at %s is unsupported by the Qoder SDK. "
+                                    "Minimum required version: %s.",
+                                    match.group(1), self._cli_path, MINIMUM_RUNTIME_VERSION,
+                                )
+            except Exception:
+                pass
+            finally:
+                if version_process:
+                    with suppress(Exception):
+                        version_process.terminate()
+                    remaining = deadline - time.monotonic()
+                    try:
+                        with anyio.fail_after(max(0.01, remaining)):
+                            await version_process.wait()
+                    except TimeoutError:
+                        with suppress(Exception):
+                            version_process.kill()
+                        with suppress(Exception):
+                            with anyio.fail_after(_PROCESS_REAP_TIMEOUT_SECONDS):
+                                await version_process.wait()
+
+    return NoWindowSubprocessCLITransport
+
+
+def _make_no_window_transport(options):
+    return _no_window_transport_type()(prompt="", options=options)
+
+
+def _build_client(options):
+    sdk = _sdk()
+    if os.name == "nt":
+        return sdk.QoderSDKClient(options, transport=_make_no_window_transport(options))
+    return sdk.QoderSDKClient(options)
+
+
+async def _disconnect_with_timeout(client, timeout: float = _DISCONNECT_TIMEOUT_SECONDS) -> None:
+    transport = getattr(client, "_custom_transport", None)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    # A connected client closes its transport through Query.  Only failed
+    # connects need the injected transport closed explicitly.
+    close_transport = transport is not None and getattr(client, "_query", None) is None
+    disconnected = False
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=timeout)
+        disconnected = True
+    finally:
+        if transport is not None and (close_transport or not disconnected):
+            remaining = deadline - loop.time()
+            if remaining > 0:
+                await asyncio.wait_for(transport.close(), timeout=remaining)
 
 
 def _secret_values() -> list[str]:
@@ -118,6 +305,8 @@ class QoderStream:
         self._client = None
         self._started = False
         self._stop_requested = threading.Event()
+        self._cleanup_started = threading.Event()
+        self.cleanup_unknown = False
         self._pending_tools: dict[str, str] = {}
         self._streamed_messages: set[str] = set()
         self._stderr_lines: list[str] = []
@@ -152,7 +341,7 @@ class QoderStream:
         self._task = asyncio.current_task()
         options = self._options_factory(model=self.model, resume_session=self.resume_session, stderr=self._on_stderr)
         sdk = _sdk()
-        client = self._client_factory(options) if self._client_factory else sdk.QoderSDKClient(options)
+        client = self._client_factory(options) if self._client_factory else _build_client(options)
         self._client = client
         code = 0
         saw_result = False
@@ -184,9 +373,16 @@ class QoderStream:
             code = 1
             self._queue.put({"kind": "fatal", "line": sanitize_error(exc)})
         finally:
+            # Once cleanup starts, a later stop() must not cancel disconnect and
+            # strand the iterator without its terminal event.
+            self._cleanup_started.set()
             try:
-                await client.disconnect()
+                await _disconnect_with_timeout(client)
+            except asyncio.TimeoutError:
+                self.cleanup_unknown = True
+                self._on_stderr("关闭 Qoder 会话超时，已停止等待")
             except Exception as exc:
+                self.cleanup_unknown = True
                 self._on_stderr(f"关闭 Qoder 会话失败：{sanitize_error(exc)}")
             self.exit_code = code
             self._queue.put({"kind": "exit", "code": code})
@@ -258,12 +454,52 @@ class QoderStream:
             })
         return events
 
+    def _transport_process(self):
+        transport = getattr(self._client, "_custom_transport", None)
+        return getattr(transport, "_process", None)
+
+    def _transport_process_running(self) -> bool:
+        process = self._transport_process()
+        return process is not None and getattr(process, "returncode", None) is None
+
     def stop(self) -> None:
+        """Request cancellation and wait a bounded time for SDK cleanup."""
         self._stop_requested.set()
         task = self._task
         loop = self._loop
-        if task is not None and loop is not None and not task.done():
+        if (
+            task is not None
+            and loop is not None
+            and not task.done()
+            and not self._cleanup_started.is_set()
+        ):
             loop.call_soon_threadsafe(task.cancel)
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=_STOP_JOIN_TIMEOUT_SECONDS)
+        process = self._transport_process()
+        if process is not None and getattr(process, "returncode", None) is None:
+            from .claude_api import kill_process_tree
+
+            kill_process_tree(process.pid)
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=_PROCESS_REAP_TIMEOUT_SECONDS)
+            if self._transport_process_running():
+                self.cleanup_unknown = True
+                self._on_stderr("停止后 Qoder 子进程仍未退出，清理状态未知")
+        if not self.is_running():
+            self.cleanup_unknown = False
+
+    def wait(self, timeout: float = _PROCESS_REAP_TIMEOUT_SECONDS) -> None:
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        if not self.is_running():
+            self.cleanup_unknown = False
+
+    def is_running(self) -> bool:
+        thread = self._thread
+        return (thread is not None and thread.is_alive()) or self._transport_process_running()
 
     def stderr_lines(self) -> list[str]:
         return list(self._stderr_lines)
@@ -274,35 +510,75 @@ def fetch_catalog(
     timeout: float = 45.0,
     client_factory: Callable[[object], object] | None = None,
     options_factory: Callable[..., object] | None = None,
+    *,
+    cleanup_timeout: float = _CATALOG_CLEANUP_TIMEOUT_SECONDS,
 ) -> dict:
-    """读取当前账号可用模型与额度摘要，不发起模型对话。"""
+    """读取当前账号可用模型与额度摘要，不发起模型对话。
+
+    ``timeout`` bounds the SDK operation.  On expiry the worker task is
+    cancelled and given a separate bounded grace period to disconnect before
+    the caller receives TimeoutError.
+    """
     result_queue: queue.Queue[dict] = queue.Queue()
+    cancel_requested = threading.Event()
+    state_lock = threading.Lock()
+    state: dict[str, object] = {"loop": None, "task": None}
 
     def worker() -> None:
         async def run() -> None:
+            loop = asyncio.get_running_loop()
+            task = asyncio.current_task()
+            with state_lock:
+                state["loop"] = loop
+                state["task"] = task
+            if cancel_requested.is_set():
+                return
+
             options = (options_factory or build_options)(model=model, resume_session=None, stderr=None)
-            sdk = _sdk()
-            client = client_factory(options) if client_factory else sdk.QoderSDKClient(options)
+            if cancel_requested.is_set():
+                return
+            client = client_factory(options) if client_factory else _build_client(options)
+            result = None
             try:
+                if cancel_requested.is_set():
+                    return
                 await client.connect()
                 models = await client.get_available_models()
                 try:
                     usage = await client.get_usage_info()
                 except Exception:
                     usage = None
-                result_queue.put({"models": models, "usage": usage})
+                result = {"models": models, "usage": usage}
             finally:
-                await client.disconnect()
+                await _disconnect_with_timeout(client)
+            if result is not None and not cancel_requested.is_set():
+                result_queue.put(result)
 
         try:
             asyncio.run(run())
+        except asyncio.CancelledError:
+            pass
         except Exception as exc:
-            result_queue.put({"error": sanitize_error(exc)})
+            if not cancel_requested.is_set():
+                result_queue.put({"error": sanitize_error(exc)})
 
-    threading.Thread(target=worker, name="qoder-sdk-catalog", daemon=True).start()
+    thread = threading.Thread(target=worker, name="qoder-sdk-catalog", daemon=True)
+    thread.start()
     try:
         return result_queue.get(timeout=timeout)
     except queue.Empty as exc:
+        cancel_requested.set()
+        with state_lock:
+            loop = state["loop"]
+            task = state["task"]
+        if isinstance(loop, asyncio.AbstractEventLoop) and isinstance(task, asyncio.Task):
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # The worker exited between the snapshot and cancellation.
+        thread.join(timeout=max(0.0, cleanup_timeout))
+        if thread.is_alive():
+            raise TimeoutError("读取 Qoder 模型目录超时，且客户端取消清理未确认，请重启工作台") from exc
         raise TimeoutError("读取 Qoder 模型目录超时，请检查 CLI 登录态与网络") from exc
 
 
